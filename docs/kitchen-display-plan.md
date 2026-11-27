@@ -2,7 +2,7 @@
 
 # Kitchen screen (KDS) — plan
 
-Status: **planned 2026-11-28, nothing built; decisions Q-K1 to Q-K5 taken the same day** (end of this file). Not needed for
+Status: **planned 2026-11-28; step 1 (events and ingest) done the same day; decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
 the first pilot; built while waiting for hosting (PLAN.md Q4). Model plan: **HIGH** for the event and ingest steps (sync, schema versions, scope), **STANDARD** for the
 screens. This is the "kitchen tickets" item that PLAN.md section 3 lists as "next after tables, not v1"; it becomes phase 13.
 
@@ -143,7 +143,7 @@ Order matters: the event schema first, because it is the hardest to change later
 
 | # | Step | Model | Done when |
 |---|------|-------|-----------|
-| 1 | **Events and ingest.** Schema v3, new event types (including `order.line_noted`, so the schema bumps once), fold of line state and notes, ingest rules 1 to 6, N-1 path, seed, shared and API tests, fault-injection cases (duplicate, reorder, bump after void, two kitchens bump) | HIGH | tests green on real Postgres after `up:fresh:test`; mutants for each rule caught |
+| 1 | **Events and ingest.** Schema v3, new event types (including `order.line_noted`, so the schema bumps once), fold of line state and notes, ingest rules 1 to 6, N-1 path, seed, shared and API tests, fault-injection cases (duplicate, reorder, bump after void, two kitchens bump) | HIGH | **Done 2026-11-28.** After `up:fresh:test`: DB 51/51, API 283/283 (new `kitchen.test.ts` 11/11), shared 82/82 (10 new), tablet 105/105, typecheck clean; 47 new `kds-*` mutants plus 5 updated ones, 52/52 caught (`.validation/kds1-mutants.log`). Notes below |
 | 2 | **Kitchen role, device and pull.** `kitchen` role and permission, `counter.kind`, enrolling a kitchen tablet, manager creates kitchen staff, `/sync/orders` returns fired rounds, stream nudge on fire and on bump. One implicit station | HIGH | permission matrix test with the new column; a kitchen device cannot sell or open a shift, a kitchen user cannot sign in on a till (tested); cross-outlet and cross-tenant reads refused; mutants |
 | 3 | **Stations (optional, Q-K6).** `station` table, category and item mapping, Settings → Kitchen. Skip until a customer has more than one cooking place | HIGH (RLS, scope), STANDARD (screen) | RLS test per new table, route-scope test, Settings browser check at 1024 and 820 wide |
 | 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | tablet unit tests; browser run of both modes, including a noted line staying separate from an unnoted one |
@@ -152,6 +152,42 @@ Order matters: the event schema first, because it is the hardest to change later
 | 7 | **Offline ticket (optional, Q-K3).** Print when sync is down or the kitchen is silent | STANDARD | browser run with the network cut: ticket prints, sale completes, nothing is lost when sync returns |
 | 8 | **Reports.** Prep time per station and item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | report test with known timestamps; `EXPLAIN` not needed at this size |
 | 9 | Customer "now serving" board | STANDARD | optional; only if asked for |
+
+### Step 1 notes (2026-11-28)
+
+What was built, and decisions the next steps must know:
+
+- **Versions.** Order events are versioned as one family: `ORDER_SCHEMA_VERSION = 3`, and every pre-existing order event
+  type accepts 2 and 3 (`KNOWN` in `ingest.ts`). The new events exist only as 3. `payment.taken` of a running order stays
+  at 2 (`ORDER_PAYMENT_VERSION`), because its shape did not change. A v2 `order.line_added` carrying a note is refused.
+- **`order.fired` carries `lines: [{lineId, qty, note}]`**: what the sender saw. "CHANGED −1" and "NOTE CHANGED" are measured
+  against that, not against the fold at the fire's time position, so clock skew between tablets cannot invent a change.
+  `sinceFired(line)` in `packages/shared/src/order.ts` is the one rule for rules 1 and 6; the board (step 5) calls it.
+- **Kitchen events are one line each** (`kitchen.line_started|ready|recalled`, `order.line_served`), so a bump is N events and
+  rule 4 is per line: the second bump is recorded as applied but answered `duplicate`. A second recall, start or serve, or a
+  note set to what it already is, is answered the same way. A recall more than `RECALL_WINDOW_MS` (2 min, device time) after
+  the ready is `rejected:recall_too_late`.
+- **Who.** Start, ready and recall need role `kitchen` or `manager` at the outlet (`not_kitchen` otherwise). The `kitchen`
+  role does not exist until step 2, so for now the tests bump as the manager. Fire, serve and note need a cashier or waiter.
+  A kitchen event on a line that was never fired is `rejected:not_fired`. That rejection is final rather than a deferral,
+  because the board only ever shows fired lines.
+- **Rule 2.** A kitchen event on a removed line or a void order is applied. Fire, serve and note on a void order, or on a line
+  whose only rows are on voided sales, are `rejected:sale_void`.
+- **Rule 5.** `sale_line_guard` (0004) now lets the five prep columns (`note`, `fired_round`, `started_at`, `ready_at`,
+  `served_at`) change on a paid or void sale's lines. Every other column, including any added later, stays frozen (a `to_jsonb`
+  comparison). A prep write also touches the root sale, so `order_visit` is stamped and other tablets pull it.
+- **Merge rule.** `mergesInto` (shared) means a live line, the same item, the same note, and not yet fired. More of a fired
+  dish becomes a new line for the next round. The tablet's `addToOrder` calls it, passing note `null` until step 4 adds notes.
+- **Seed.** Each tenant's voided past visit now has one line that was fired, noted, cooked and then removed, plus its
+  `order_fire` row. This gives the cross-tenant RLS test rows to check.
+- **Fixed on the way (pre-existing, phase 12).** The server's fold (`visitEvents`) and the `/sync/orders` pull selected
+  events with `type LIKE 'order.%'`, which also takes `order.voided`. The order-event parser refuses that type, so after a
+  split was voided the next event of its visit hit a parse error, and the push answered 500. Both now select
+  `ORDER_EVENT_TYPES`. The last test in `kitchen.test.ts` covers it, and so does the `kds-fold-takes-voided` mutant.
+- **Not done here, by plan.** Step 2's pull sends the new events to tablets of the current build. An old-build tablet that
+  pulls a visit holding a v3 kitchen event before it updates would refuse the page. Step 2 must decide that (filter by the
+  tablet's version, or rely on the update prompt). Fold ordering of a recall against another tablet's ready, under clock
+  skew, is the accepted risk in the risks table.
 
 Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
 they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real

@@ -245,14 +245,23 @@ for (const t of Object.values(SEED)) {
                          subtotal_paise, tax_paise, total_paise, created_at_device)
        VALUES (gen_random_uuid(), $1, $2, '2026-01-02', $3, $4, 'open', 1, 1000, 50, 1050, '2026-01-02T09:00:00Z') RETURNING id`,
       [t.id, outletId, deviceIds[n], waiterIds[n]]);
-    // A past table visit, voided (empty, so its money is zero): every tenant then has an order_visit row (phase 12
-    // step 7), and no table is left occupied for the tests and browser runs that seat T1.
-    await client.query(
+    // A past table visit, voided (no live line, so its money is zero): every tenant then has an order_visit row (phase 12
+    // step 7), and no table is left occupied for the tests and browser runs that seat T1. Its one line was sent to the
+    // kitchen with a note, cooked, then taken off (kitchen rule 1, waste): every tenant then has an order_fire row.
+    const visit = await client.query(
       `INSERT INTO sale (id, tenant_id, outlet_id, business_date, device_id, created_by, status, void_reason, menu_version, table_id, order_root_id,
                          subtotal_paise, tax_paise, total_paise, created_at_device)
        SELECT v.id, $1, $2, '2026-01-02', $3, $4, 'void', 'abandoned_at_shift_close', 1, dt.id, v.id, 0, 0, 0, '2026-01-02T08:00:00Z'
-         FROM (SELECT gen_random_uuid() AS id) v, dining_table dt WHERE dt.outlet_id = $2 AND dt.is_default AND dt.deleted_at IS NULL`,
+         FROM (SELECT gen_random_uuid() AS id) v, dining_table dt WHERE dt.outlet_id = $2 AND dt.is_default AND dt.deleted_at IS NULL RETURNING id`,
       [t.id, outletId, deviceIds[n], waiterIds[n]]);
+    await client.query(
+      `INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id)
+       VALUES (gen_random_uuid(), $1, $2, 1, '2026-01-02T08:01:00Z', $3, $4)`, [t.id, visit.rows[0].id, waiterIds[n], deviceIds[n]]);
+    await client.query(
+      `INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise,
+                              added_by, added_at, removed_by, removed_at, note, fired_round, started_at, ready_at)
+       VALUES ($1, $2, $3, 'Tea', 1000, 500, 1, 1000, 50, $4, '2026-01-02T08:00:30Z', $4, '2026-01-02T08:06:00Z', 'Less sugar', 1,
+               '2026-01-02T08:02:00Z', '2026-01-02T08:05:00Z')`, [t.id, visit.rows[0].id, itemIds[TEA], waiterIds[n]]);
     await client.query(
       `INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise)
        VALUES ($1, $2, $3, 'Tea', 1000, 500, 1, 1000, 50)`, [t.id, open.rows[0].id, itemIds[TEA]]);

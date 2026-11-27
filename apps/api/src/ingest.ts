@@ -17,7 +17,7 @@ import {
 } from '@pos/shared';
 import { audit } from './audit.js';
 import { withTenant } from './db.js';
-import { applyOrderChange, applyOrderOpened, lockVisit, payOrder, settleVisit } from './order-ingest.js';
+import { applyLineStep, applyOrderChange, applyOrderOpened, isLineStep, lockVisit, payOrder, settleVisit } from './order-ingest.js';
 import { Defer, Reject, RejectUnrecorded } from './sync-outcome.js';
 import { cashOf, refusedPaymentsOf } from './refused.js';
 import { refundsOf } from './refunds.js';
@@ -33,8 +33,10 @@ const MODES: GstRounding[] = ['half_up', 'up', 'down'];
 // Event versions this server ingests, per type (PLAN 7.8, N-1). An event's version is the version of its own shape.
 const KNOWN: Record<string, readonly number[]> = {
   'sale.created': [1], 'payment.taken': [1, 2], 'print.reprinted': [1], 'shift.opened': [1], 'shift.closed': [1], 'sale.voided': [1],
-  'order.opened': [2], 'order.line_added': [2], 'order.line_changed': [2], 'order.line_removed': [2], 'order.moved': [2],
-  'order.discount_set': [2], 'order.voided': [2],
+  'order.opened': [2, 3], 'order.line_added': [2, 3], 'order.line_changed': [2, 3], 'order.line_removed': [2, 3], 'order.moved': [2, 3],
+  'order.discount_set': [2, 3], 'order.voided': [2, 3],
+  'order.fired': [3], 'kitchen.line_started': [3], 'kitchen.line_ready': [3], 'kitchen.line_recalled': [3], 'order.line_served': [3],
+  'order.line_noted': [3],
 };
 
 export async function ingest(p: DevicePrincipal, e: Envelope, settings: TradingSettings): Promise<Result> {
@@ -67,6 +69,7 @@ async function decide(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, setting
   if (typeof version !== 'number' || !KNOWN[type]!.includes(version)) throw new RejectUnrecorded('unsupported_schema_version');
 
   let reason: string | null = null;
+  let duplicate = false; // applied, but it changed nothing already so (kitchen rule 4)
   const parsed = OutboxEvent.safeParse(e.payload);
   await c.query('SAVEPOINT ev');
   try {
@@ -82,6 +85,7 @@ async function decide(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, setting
     else if (ev.type === 'order.voided') await applyOrderVoid(c, p, ev);
     else if (ev.type === 'print.reprinted') await applyReprint(c, p, ev);
     else if (ev.type === 'order.opened') await applyOrderOpened(c, p, e, ev, (d) => businessDay(c, p, d));
+    else if (isLineStep(ev)) duplicate = (await applyLineStep(c, p, e, ev)) === 'duplicate';
     else await applyOrderChange(c, p, e, ev, settings);
     await c.query('RELEASE SAVEPOINT ev');
   } catch (err) {
@@ -107,7 +111,7 @@ async function decide(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, setting
   if (p.revokedAt) {
     await audit(c, { tenantId: p.tenantId, actorKind: 'device', actorId: p.deviceId, action: 'sync.from_revoked_device', entity: 'sync_event', entityId: e.eventId, detail: { type } });
   }
-  return { eventId: e.eventId, status: 'applied' };
+  return { eventId: e.eventId, status: duplicate ? 'duplicate' : 'applied' };
 }
 
 async function businessDay(c: pg.PoolClient, p: DevicePrincipal, date: string): Promise<{ id: string; closed: boolean }> {

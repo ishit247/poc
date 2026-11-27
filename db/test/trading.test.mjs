@@ -144,6 +144,34 @@ test('a paid sale cannot be edited, deleted or have its lines/payments changed (
   });
 });
 
+test('kitchen (phase 13): a closed sale\'s lines take prep and notes, nothing else; notes are short plain text; order_fire is append-only', async () => {
+  await inTx(async (c, x) => {
+    const s = await newSale(c, x, { status: 'open' });
+    await c.query(`INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise, fired_round)
+                   VALUES ($1,$2,$3,'Tea',1050,0,1,1050,0,1)`, [A, s, x.item]);
+    await pay(c, s, 1050);
+    await c.query("UPDATE sale SET status = 'paid', receipt_no = 'C1-20260301-0031', receipt_seq = 31 WHERE id = $1", [s]);
+    await c.query('SET CONSTRAINTS ALL IMMEDIATE');
+    // Rule 5: a paid dish is still cooked and served; its note may still change.
+    const ok = await c.query("UPDATE sale_line SET started_at = now(), ready_at = now(), served_at = now(), note = 'No onion' WHERE sale_id = $1", [s]);
+    assert.equal(ok.rowCount, 1);
+    await fails(c, "UPDATE sale_line SET ready_at = NULL, qty = 2, line_total_paise = 2100 WHERE sale_id = $1", [s], /line of a paid sale cannot be changed/);
+    await fails(c, 'DELETE FROM sale_line WHERE sale_id = $1', [s], /line of a paid sale cannot be changed/);
+    for (const bad of ['', 'x'.repeat(81), 'No\nonion']) {
+      await fails(c, 'UPDATE sale_line SET note = $2 WHERE sale_id = $1', [s, bad], /sale_line_note_check/);
+    }
+    await fails(c, 'UPDATE sale_line SET fired_round = NULL WHERE sale_id = $1', [s], /sale_line_prep_fired/); // ready without a fire
+    const o = await newSale(c, x);
+    await fails(c, `INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise, started_at)
+                    VALUES ($1,$2,$3,'Tea',1050,0,1,1050,0,now())`, [A, o, x.item], /sale_line_prep_fired/);
+    await c.query(`INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id) VALUES (gen_random_uuid(), $1, $2, 1, now(), $3, $4)`,
+      [A, s, x.cashier, x.device]);
+    await fails(c, 'UPDATE order_fire SET round = 2 WHERE sale_id = $1', [s], /permission denied/);
+    await fails(c, 'DELETE FROM order_fire WHERE sale_id = $1', [s], /permission denied/);
+    await fails(c, 'TRUNCATE order_fire', [], /permission denied/);
+  });
+});
+
 test('a refund pays back each method exactly, only on a refunded sale, and is append-only', async () => {
   const refund = (c, x, sale, method, amount, shift = null) =>
     c.query(`INSERT INTO refund (tenant_id, sale_id, method, amount_paise, reason, shift_id, device_id, refunded_by)

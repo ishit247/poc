@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  foldOrder, orderTotals, checkPayment, liveLines, openLines, exclusiveLine, savedDiscount, OutboxEvent, OrderEvent as OrderEventSchema,
+  foldOrder, orderTotals, checkPayment, liveLines, openLines, exclusiveLine, savedDiscount, OutboxEvent, OrderEvent as OrderEventSchema, UNFIRED,
+  ORDER_EVENT_TYPES, inRecallWindow, mergesInto, sinceFired,
   type OrderEnvelope, type OrderEvent, type OrderFold, type FoldedLine,
 } from '../src/index.ts';
 
@@ -228,9 +229,9 @@ function replay(events: OrderEnvelope[]): { tableId: string | null; lines: Folde
     if (p.type === 'order.opened') tableId = p.tableId;
     else if (p.type === 'order.moved') tableId = p.tableId;
     else if (p.type === 'order.discount_set') discount = { rule: p.discount, onSaleId: p.onSaleId, by: p.by, at: p.at };
-    else if (p.type === 'order.line_added') lines.set(p.lineId, { lineId: p.lineId, itemId: p.itemId, name: p.name, unitPaise: p.unitPaise as FoldedLine['unitPaise'], gstRateBp: p.gstRateBp, qty: p.qty, addedBy: p.by, addedAt: p.at, removedBy: null, removedAt: null });
+    else if (p.type === 'order.line_added') lines.set(p.lineId, { lineId: p.lineId, itemId: p.itemId, name: p.name, unitPaise: p.unitPaise as FoldedLine['unitPaise'], gstRateBp: p.gstRateBp, qty: p.qty, addedBy: p.by, addedAt: p.at, removedBy: null, removedAt: null, note: null, prep: UNFIRED });
     else if (p.type === 'order.line_changed') lines.get(p.lineId)!.qty = p.qty;
-    else { const l = lines.get(p.lineId)!; if (!l.removedAt) { l.removedAt = p.at; l.removedBy = p.by; } }
+    else if (p.type === 'order.line_removed') { const l = lines.get(p.lineId)!; if (!l.removedAt) { l.removedAt = p.at; l.removedBy = p.by; } }
   }
   return { tableId, lines: [...lines.values()], discount };
 }
@@ -299,4 +300,117 @@ test('order fold property: the total is the sum of the live lines, removed lines
       if (c.kind === 'ok') assert.deepEqual([c.late.length, c.overridden.length], [0, 0], `seed ${seed}`);
     }
   }
+});
+
+// --- kitchen (phase 13, docs/kitchen-display-plan.md): v3 events, notes and prep in the fold
+
+const V3 = { schemaVersion: 3 as const, saleId: SALE };
+const noted = (line: number, note: string, s: number, by = uid(91)): OrderEvent => ({ ...V3, type: 'order.line_noted', lineId: uid(100 + line), note, by, at: sec(s) });
+const fire = (round: number, lines: [number, number, string | null][], s: number, by = uid(90)): OrderEvent =>
+  ({ ...V3, type: 'order.fired', round, lines: lines.map(([n, qty, note]) => ({ lineId: uid(100 + n), qty, note })), by, at: sec(s) });
+type StepType = 'kitchen.line_started' | 'kitchen.line_ready' | 'kitchen.line_recalled' | 'order.line_served';
+const step = (type: StepType, line: number, s: number, by = uid(95)): OrderEvent => ({ ...V3, type, lineId: uid(100 + line), by, at: sec(s) });
+const addNoted = (line: number, qty: number, s: number, note: string): OrderEvent => ({ ...(add(line, qty, s) as object), schemaVersion: 3, note } as OrderEvent);
+
+test('kitchen events: v3 only; a note is plain text of 1 to 80 characters, trimmed; a v2 add may not carry one', () => {
+  const ok = (p: unknown) => OutboxEvent.safeParse(p).success;
+  assert.ok(ok(addNoted(1, 1, 0, 'No onion')));
+  assert.equal((OutboxEvent.parse(addNoted(1, 1, 0, '  No onion ')) as { note?: string }).note, 'No onion');
+  assert.ok(!ok({ ...addNoted(1, 1, 0, 'No onion'), schemaVersion: 2 }), 'v2 add with a note');
+  assert.ok(ok(add(1, 1, 0)), 'v2 add without a note still parses (N-1)');
+  assert.ok(ok({ ...add(1, 1, 0), schemaVersion: 3 }), 'v3 add without a note');
+  assert.ok(!ok(addNoted(1, 1, 0, '   ')), 'a blank note on an add');
+  assert.ok(ok(addNoted(1, 1, 0, 'x'.repeat(80))));
+  assert.ok(!ok(addNoted(1, 1, 0, 'x'.repeat(81))), 'an 81-character note');
+  assert.ok(!ok(addNoted(1, 1, 0, 'No\nonion')), 'a control character');
+  assert.ok(ok(noted(1, '', 5)), 'an empty line_noted clears');
+  for (const e of [noted(1, 'Less oil', 5), fire(1, [[1, 1, null]], 5), step('kitchen.line_ready', 1, 5), step('order.line_served', 1, 5)]) {
+    assert.ok(ok(e), e.type);
+    assert.ok(!ok({ ...e, schemaVersion: 2 }), `${e.type} v2`);
+  }
+  assert.ok(!ok(fire(1, [[1, 1, null], [1, 2, null]], 5)), 'a line twice in one fire');
+  assert.ok(!ok(fire(0, [[1, 1, null]], 5)), 'round 0');
+  for (const e of [open(uid(50)), change(1, 2, 1), remove(1, 2), move(uid(51), 3)]) assert.ok(ok({ ...e, schemaVersion: 3 }), `${e.type} v3`);
+});
+
+test('kitchen: the fold selects order events by name, and order.voided is not one of them', () => {
+  assert.ok(ORDER_EVENT_TYPES.includes('kitchen.line_ready') && ORDER_EVENT_TYPES.includes('order.fired') && ORDER_EVENT_TYPES.includes('order.line_added'));
+  assert.ok(!ORDER_EVENT_TYPES.includes('order.voided'));
+});
+
+test('kitchen fold: a note is the add\'s, overridden by line_noted whatever the clocks say; the latest wins; empty clears', () => {
+  const base = [env('A', 1, addNoted(1, 1, 30, 'No onion'))];
+  assert.equal(line(foldOrder(SALE, base), 1)!.note, 'No onion');
+  assert.equal(line(foldOrder(SALE, [...base, env('B', 1, noted(1, 'Extra spicy', 5))]), 1)!.note, 'Extra spicy', 'B saw the add; its clock is behind');
+  const two = [env('B', 1, noted(1, 'Less oil', 40)), env('C', 1, noted(1, 'Extra spicy', 50))];
+  assert.equal(line(foldOrder(SALE, [...base, ...two]), 1)!.note, 'Extra spicy');
+  assert.equal(line(foldOrder(SALE, [two[1]!, ...base, two[0]!]), 1)!.note, 'Extra spicy');
+  assert.equal(line(foldOrder(SALE, [...base, env('B', 1, noted(1, '', 40))]), 1)!.note, null);
+  assert.equal(line(foldOrder(SALE, [env('A', 1, add(1, 1, 0))]), 1)!.note, null);
+});
+
+test('kitchen fold: a v2 add and a v3 add without a note are the same line; a different note is a conflict', () => {
+  const v3 = { ...(add(1, 1, 0) as object), schemaVersion: 3 } as OrderEvent;
+  assert.deepEqual(foldOrder(SALE, [env('A', 1, add(1, 1, 0)), env('A', 2, v3)]).anomalies, []);
+  assert.deepEqual(foldOrder(SALE, [env('A', 1, addNoted(1, 1, 0, 'No onion')), env('A', 2, addNoted(1, 1, 0, 'Less oil'))]).anomalies,
+    [{ kind: 'line_conflict', lineId: uid(101) }]);
+});
+
+test('kitchen fold: a line\'s first fire is its round, with the quantity and note the sender saw', () => {
+  const f = foldOrder(SALE, [env('A', 1, add(1, 2, 0)), env('A', 2, fire(1, [[1, 2, null]], 10)), env('B', 1, fire(2, [[1, 3, 'x']], 20))]);
+  assert.deepEqual(line(f, 1)!.prep.fired, { round: 1, at: sec(10), by: uid(90), qty: 2, note: null });
+  // Sorted by time, so the arrival order does not matter.
+  const g = foldOrder(SALE, [env('B', 1, fire(2, [[1, 3, 'x']], 20)), env('A', 2, fire(1, [[1, 2, null]], 10)), env('A', 1, add(1, 2, 0))]);
+  assert.deepEqual(line(g, 1)!.prep, line(f, 1)!.prep);
+  assert.equal(line(foldOrder(SALE, [env('A', 1, add(1, 2, 0))]), 1)!.prep.fired, null);
+});
+
+test('kitchen rules 1 and 6: what changed since the fire is a cancel, a quantity change, or a note change', () => {
+  const base = [env('A', 1, add(1, 3, 0)), env('A', 2, add(2, 1, 1)), env('A', 3, fire(1, [[1, 3, null], [2, 1, null]], 10))];
+  const f = foldOrder(SALE, [...base, env('B', 1, change(1, 2, 20)), env('B', 2, remove(2, 21))]);
+  assert.deepEqual(sinceFired(line(f, 1)!), { cancelled: false, qtyDelta: -1, noteChanged: false });
+  assert.deepEqual(sinceFired(line(f, 2)!), { cancelled: true, qtyDelta: 0, noteChanged: false });
+  const n = foldOrder(SALE, [...base, env('B', 1, noted(1, 'No onion', 30))]);
+  assert.deepEqual(sinceFired(line(n, 1)!), { cancelled: false, qtyDelta: 0, noteChanged: true });
+  assert.deepEqual(sinceFired(line(foldOrder(SALE, base), 1)!), { cancelled: false, qtyDelta: 0, noteChanged: false });
+  assert.equal(sinceFired(line(foldOrder(SALE, [env('A', 1, add(1, 3, 0))]), 1)!), null);
+});
+
+test('kitchen fold: start and serve are first-wins; ready and recall toggle in time order; a second bump keeps the first', () => {
+  const base = [env('A', 1, add(1, 1, 0)), env('A', 2, fire(1, [[1, 1, null]], 10))];
+  const p = (xs: OrderEnvelope[]) => line(foldOrder(SALE, [...base, ...xs]), 1)!.prep;
+  assert.equal(p([env('K', 1, step('kitchen.line_started', 1, 20)), env('K', 2, step('kitchen.line_started', 1, 25))]).startedAt, sec(20));
+  assert.equal(p([env('K', 1, step('kitchen.line_ready', 1, 30)), env('L', 1, step('kitchen.line_ready', 1, 31))]).readyAt, sec(30), 'rule 4');
+  assert.equal(p([env('K', 1, step('kitchen.line_ready', 1, 30)), env('K', 2, step('kitchen.line_recalled', 1, 40))]).readyAt, null);
+  const again = [env('K', 1, step('kitchen.line_ready', 1, 30)), env('K', 2, step('kitchen.line_recalled', 1, 40)), env('K', 3, step('kitchen.line_ready', 1, 50))];
+  assert.equal(p(again).readyAt, sec(50));
+  assert.equal(p([again[2]!, again[0]!, again[1]!]).readyAt, sec(50), 'arrival order does not matter');
+  assert.equal(p([env('K', 1, step('kitchen.line_recalled', 1, 25))]).readyAt, null, 'a recall of a line not ready changes nothing');
+  assert.equal(p([env('W', 1, step('order.line_served', 1, 60)), env('C', 1, step('order.line_served', 1, 70))]).servedAt, sec(60));
+});
+
+test('kitchen rule 2: prep on a removed line still folds (the food exists); prep for a line never added is an orphan', () => {
+  const f = foldOrder(SALE, [env('A', 1, add(1, 1, 0)), env('A', 2, fire(1, [[1, 1, null]], 10)), env('B', 1, remove(1, 20)), env('K', 1, step('kitchen.line_ready', 1, 30))]);
+  assert.equal(line(f, 1)!.prep.readyAt, sec(30));
+  assert.equal(orderTotals(f).total, 0, 'prep never makes money');
+  assert.deepEqual(foldOrder(SALE, [env('K', 1, step('kitchen.line_ready', 9, 30))]).anomalies, [{ kind: 'orphan', lineId: uid(109) }]);
+});
+
+test('add-merge rule: only into a live, unfired line of the same item with the same note', () => {
+  const f = foldOrder(SALE, [env('A', 1, add(1, 1, 0)), env('A', 2, addNoted(2, 1, 1, 'No onion')), env('A', 3, add(3, 1, 2)),
+    env('A', 4, fire(1, [[3, 1, null]], 5)), env('A', 5, add(4, 1, 3)), env('A', 6, remove(4, 6))]);
+  const [l1, l2, l3, l4] = [1, 2, 3, 4].map((n) => line(f, n)!);
+  assert.ok(mergesInto(l1!, uid(201), null));
+  assert.ok(!mergesInto(l1!, uid(202), null), 'another item');
+  assert.ok(!mergesInto(l1!, uid(201), 'No onion'), 'a noted add into an unnoted line');
+  assert.ok(!mergesInto(l2!, uid(202), null), 'an unnoted add into a noted line');
+  assert.ok(!mergesInto(l2!, uid(202), 'Less oil'), 'a different note');
+  assert.ok(mergesInto(l2!, uid(202), 'No onion'));
+  assert.ok(!mergesInto(l3!, uid(203), null), 'a fired line');
+  assert.ok(!mergesInto(l4!, uid(204), null), 'a removed line');
+});
+
+test('recall window: two minutes after the ready, by device time', () => {
+  assert.ok(inRecallWindow(sec(0), sec(120)));
+  assert.ok(!inRecallWindow(sec(0), sec(121)));
 });

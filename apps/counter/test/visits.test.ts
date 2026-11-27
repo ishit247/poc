@@ -6,7 +6,7 @@
 import 'fake-indexeddb/auto';
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { foldOrder, liveLines, paise, DEFAULT_SETTINGS, type ClosedLine, type MenuEntry, type OrderEvent, type Tender } from '@pos/shared';
+import { foldOrder, liveLines, paise, DEFAULT_SETTINGS, ORDER_SCHEMA_VERSION, type ClosedLine, type MenuEntry, type OrderEvent, type Tender } from '@pos/shared';
 import { db, type DeviceInfo } from '../src/db.ts';
 import { payOrder, type Actor } from '../src/sale.ts';
 import { addToOrder, applyVisits, openOrder, orderById, setLineQty, tableStates, voidOrder, type PulledVisit } from '../src/order.ts';
@@ -288,7 +288,7 @@ test('7c: a cashier voids another device\'s order here with a reason: the event,
   assert.equal(v.status, 'void');
   const out = (await db.outbox.toArray()).map((r) => r.payload);
   assert.deepEqual(out.map((x) => x.type), ['order.line_added', 'order.voided']);
-  assert.deepEqual(out[1], { type: 'order.voided', schemaVersion: 2, saleId: root, voidedBy: cashier.id, reason: 'guest left', at: (out[1] as any).at });
+  assert.deepEqual(out[1], { type: 'order.voided', schemaVersion: ORDER_SCHEMA_VERSION, saleId: root, voidedBy: cashier.id, reason: 'guest left', at: (out[1] as any).at });
   assert.equal((await db.visits.get(root))?.view, undefined, 'the view is gone');
   assert.equal(await db.orderEvents.where('saleId').equals(root).count(), 0);
   assert.equal((await tableStates()).find((s) => s.table.id === T1)!.orders.length, 0, 'the table is free here');

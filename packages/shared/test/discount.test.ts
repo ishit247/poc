@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  checkPayment, discountLines, discountOn, discountOverCap, OutboxEvent, paise, taxOn, totals, DEFAULT_SETTINGS,
+  checkPayment, discountLines, discountOn, discountOverCap, OutboxEvent, paise, taxOn, totals, DEFAULT_SETTINGS, UNFIRED,
   type Cart, type FoldedLine, type OrderFold,
 } from '../src/index.ts';
 
@@ -105,7 +105,7 @@ test('discount cap: a percentage by its rate, a flat amount by its share of the 
 });
 
 const folded = (lineId: string, unit: number, gst: number, qty: number): FoldedLine => ({
-  ...line(lineId, unit, gst, qty), lineId, addedBy: 'u', addedAt: '2026-11-15T10:00:00Z', removedBy: null, removedAt: null,
+  ...line(lineId, unit, gst, qty), lineId, addedBy: 'u', addedAt: '2026-11-15T10:00:00Z', removedBy: null, removedAt: null, note: null, prep: UNFIRED,
 });
 const foldOf = (lines: FoldedLine[]): OrderFold => ({ saleId: 's', opened: null, tableId: null, lines, discount: null, anomalies: [] });
 

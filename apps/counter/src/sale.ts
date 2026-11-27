@@ -2,7 +2,7 @@
 // IndexedDB transaction, so there is no state where a receipt number was spent without the
 // sale, or a sale exists that the server will never hear about.
 import {
-  discountOn, discountOverCap, nextReceipt, OutboxEvent, totals, type OutboxEventInput, validatePayments, EVENT_SCHEMA_VERSION, ORDER_SCHEMA_VERSION,
+  discountOn, discountOverCap, nextReceipt, OutboxEvent, totals, type OutboxEventInput, validatePayments, EVENT_SCHEMA_VERSION, ORDER_PAYMENT_VERSION,
   paise, type BillDiscount, type Cart, type DiscountRule, type Tender, type TradingSettings,
 } from '@pos/shared';
 import { currentShift, db, getMeta, type DeviceInfo, type LocalSale } from './db.ts';
@@ -85,7 +85,7 @@ async function takePayment(device: DeviceInfo, sale: LocalSale, tenders: Tender[
     // server (step 4), so what is listed here is what the receipt says, whatever another device did meanwhile.
     // In the order shown, which is the order the discount was split in (the server splits in this order too).
     await queue({
-      ...common, schemaVersion: ORDER_SCHEMA_VERSION, lines: sale.lines.map((l) => ({ lineId: l.lineId!, qty: l.qty, discountPaise: l.discountPaise ?? 0 })),
+      ...common, schemaVersion: ORDER_PAYMENT_VERSION, lines: sale.lines.map((l) => ({ lineId: l.lineId!, qty: l.qty, discountPaise: l.discountPaise ?? 0 })),
       discount: sale.discount ?? null, totalPaise: sale.totalPaise,
     });
     // Settled: the paid sale row is the record now. Kept events are filed under the visit's root (a split's id differs).

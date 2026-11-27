@@ -194,7 +194,17 @@ CREATE TABLE sale_line (
   added_at         timestamptz,
   removed_by       uuid,
   removed_at       timestamptz,
+  -- The kitchen (phase 13, docs/kitchen-display-plan.md): the line's note ("no onion", rule 6: plain text, no money) and
+  -- its prep. Set only by ingest from the fold of the order's events, which stays the truth; these serve queries and
+  -- reports. Prep moves on a closed sale's lines too (a paid dish is still cooked), see sale_line_guard.
+  note             text CHECK (note IS NULL OR (length(note) BETWEEN 1 AND 80 AND note !~ '[[:cntrl:]]')),
+  fired_round      int CHECK (fired_round > 0),
+  started_at       timestamptz,
+  ready_at         timestamptz,
+  served_at        timestamptz,
   UNIQUE (sale_id, line_id),
+  -- Only a line the kitchen was sent can be cooking or cooked.
+  CONSTRAINT sale_line_prep_fired CHECK (fired_round IS NOT NULL OR (started_at IS NULL AND ready_at IS NULL)),
   CHECK (line_total_paise = unit_price_paise * qty),
   CHECK (discount_paise BETWEEN 0 AND line_total_paise),
   CHECK ((added_by IS NULL) = (added_at IS NULL)),
@@ -207,7 +217,7 @@ CREATE TABLE sale_line (
 SELECT app.enable_tenant_rls('sale_line');
 -- A running order's lines change while it is open (quantity, removal, moving to a split); once the sale has left
 -- 'open' they are facts. UPDATE and DELETE are granted for that, and the guard below refuses them on any sale that
--- is not open. TRUNCATE is withheld (default privileges grant it).
+-- is not open, except for the note and prep columns. TRUNCATE is withheld (default privileges grant it).
 REVOKE TRUNCATE ON sale_line FROM pos_app;
 
 CREATE FUNCTION app.sale_line_guard() RETURNS trigger
@@ -217,6 +227,12 @@ DECLARE st text;
 BEGIN
   SELECT status INTO st FROM sale WHERE id = OLD.sale_id;
   IF st IS DISTINCT FROM 'open' THEN
+    -- Kitchen rules 2 and 5: a paid or void sale's dish may still be cooked, readied or served. Every other column,
+    -- including any added later, stays a fact.
+    IF TG_OP = 'UPDATE' AND to_jsonb(NEW) - ARRAY['note', 'fired_round', 'started_at', 'ready_at', 'served_at']
+                          = to_jsonb(OLD) - ARRAY['note', 'fired_round', 'started_at', 'ready_at', 'served_at'] THEN
+      RETURN NEW;
+    END IF;
     RAISE EXCEPTION 'a line of a % sale cannot be changed', st;
   END IF;
   IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
@@ -228,6 +244,26 @@ BEGIN
 END
 $$;
 CREATE TRIGGER sale_line_guard BEFORE UPDATE OR DELETE ON sale_line FOR EACH ROW EXECUTE FUNCTION app.sale_line_guard();
+
+-- One send of a running order to the kitchen (`order.fired`, phase 13): round `round` of the visit whose root is
+-- sale_id, numbered by the sending tablet. The lines it sent carry fired_round. Keyed by the event id, so a report can
+-- join the ledger. Append-only: a send happened. REVOKE is what withholds (default privileges grant all four).
+CREATE TABLE order_fire (
+  id          uuid PRIMARY KEY,
+  tenant_id   uuid NOT NULL REFERENCES tenant(id),
+  sale_id     uuid NOT NULL,
+  round       int NOT NULL CHECK (round > 0),
+  fired_at    timestamptz NOT NULL, -- the sending tablet's clock
+  fired_by    uuid NOT NULL,
+  device_id   uuid NOT NULL,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (tenant_id, sale_id)   REFERENCES sale(tenant_id, id),
+  FOREIGN KEY (tenant_id, fired_by)  REFERENCES app_user(tenant_id, id),
+  FOREIGN KEY (tenant_id, device_id) REFERENCES device(tenant_id, id)
+);
+CREATE INDEX order_fire_sale_ix ON order_fire (sale_id);
+SELECT app.enable_tenant_rls('order_fire');
+REVOKE UPDATE, DELETE, TRUNCATE ON order_fire FROM pos_app;
 
 CREATE TABLE payment (
   id             uuid PRIMARY KEY DEFAULT gen_random_uuid(),

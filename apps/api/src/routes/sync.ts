@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { DEFAULT_SETTINGS, type TradingSettings } from '@pos/shared';
+import { DEFAULT_SETTINGS, ORDER_EVENT_TYPES, type TradingSettings } from '@pos/shared';
 import { withTenant } from '../db.js';
 import { ingest } from '../ingest.js';
 import { ordersTopic, publish, subscribe } from '../hub.js';
@@ -127,7 +127,7 @@ const ORDERS_SQL = `
            'events', COALESCE((SELECT jsonb_agg(jsonb_build_object('deviceId', e.device_id, 'seq', e.seq, 'payload', e.payload) ORDER BY e.device_id, e.seq)
                                  FROM sync_event e
                                 WHERE e.entity_id IN (SELECT id FROM sale WHERE order_root_id = p.root_id)
-                                  AND e.outcome = 'applied' AND e.type LIKE 'order.%'), '[]'::jsonb)) END AS open
+                                  AND e.outcome = 'applied' AND e.type = ANY($4::text[])), '[]'::jsonb)) END AS open
     FROM page p
    ORDER BY p.version`;
 
@@ -177,7 +177,7 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
     const p = req.principal!;
     if (p.kind !== 'device') return reply.code(403).send({ error: 'forbidden' });
 
-    const rows = await withTenant(p.tenantId, async (c) => (await c.query(ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1'])).rows);
+    const rows = await withTenant(p.tenantId, async (c) => (await c.query(ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1', ORDER_EVENT_TYPES])).rows);
     const hasMore = rows.length > ORDER_PAGE;
     const page = hasMore ? rows.slice(0, ORDER_PAGE) : rows;
     const last = page[page.length - 1];

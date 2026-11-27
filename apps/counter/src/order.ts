@@ -21,7 +21,7 @@
 //   turns it into this device's paid `sales` row, see `payOrder`). A cashier, or the waiter who opened it, may void it
 //   here too (step 7c, `voidOrder`).
 import {
-  addItem, foldOrder, liveLines, openLines, savedDiscount, totals, DEFAULT_SETTINGS, OrderEvent, ORDER_SCHEMA_VERSION,
+  addItem, foldOrder, liveLines, mergesInto, openLines, savedDiscount, totals, DEFAULT_SETTINGS, OrderEvent, ORDER_SCHEMA_VERSION,
   type BillDiscount, type Cart, type ClosedLine, type MenuEntry, type OrderEnvelope, type OrderOpened, type TradingSettings,
 } from '@pos/shared';
 import { db, getMeta, type DeviceInfo, type LocalSale, type VisitRow } from './db.ts';
@@ -286,9 +286,12 @@ export async function addToOrder(args: {
     const sale = await openOrderRow(args.saleId);
     const root = rootOf(sale);
     const at = await stamp(args.now ?? new Date());
-    const mine = new Set((await visitEvents(root, await db.visits.get(root)))
+    const events = await visitEvents(root, await db.visits.get(root));
+    const mine = new Set(events
       .filter((e) => e.deviceId === device.deviceId && e.payload.type === 'order.line_added').map((e) => (e.payload as { lineId: string }).lineId));
-    const same = sale.lines.find((l) => l.itemId === entry.itemId && mine.has(l.lineId!));
+    // The shared add-merge rule (`mergesInto`): same item, same note (none yet: notes come with kitchen step 4), not fired.
+    const folded = new Map(foldOrder(root, events).lines.map((l) => [l.lineId, l]));
+    const same = sale.lines.find((l) => mine.has(l.lineId!) && folded.has(l.lineId!) && mergesInto(folded.get(l.lineId!)!, entry.itemId, null));
     if (same) {
       checkQty(same.qty + qty, settings);
       await write(device, { type: 'order.line_changed', schemaVersion: ORDER_SCHEMA_VERSION, saleId: root, lineId: same.lineId!, qty: same.qty + qty, by: actor.id, at });

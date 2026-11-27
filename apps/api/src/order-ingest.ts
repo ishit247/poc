@@ -7,9 +7,12 @@
 //
 // A line with a row on a paid (or void) sale is settled: changing or removing it afterwards is refused `already_paid`
 // (or `sale_void`). Every change to one visit happens under a lock on its root row, whichever device sends it.
+//
+// Kitchen prep (phase 13, docs/kitchen-display-plan.md rules 1 to 6) is `applyLineStep`: fire, start, ready, recall,
+// serve and note. It never touches money; the sale_line prep columns are the fold's, written by `writeLineState`.
 import type pg from 'pg';
 import {
-  checkPayment, discountOverCap, exclusiveLine, foldOrder, openLines, orderTotals, OrderEvent, paise,
+  checkPayment, discountOverCap, exclusiveLine, foldOrder, inRecallWindow, openLines, orderTotals, OrderEvent, ORDER_EVENT_TYPES, paise, UNFIRED,
   type ClosedLine, type FoldedLine, type GstRounding, type OrderEnvelope, type OrderFold, type OrderOpened, type PaymentTaken, type TradingSettings,
 } from '@pos/shared';
 import { audit } from './audit.js';
@@ -20,14 +23,23 @@ const SKEW_MS = 5 * 60_000;
 const MODES: GstRounding[] = ['half_up', 'up', 'down'];
 const STEPS = [0, 10, 50, 100] as const;
 
-type LineEvent = Exclude<OrderEvent, OrderOpened>;
+/** The prep events of `applyLineStep`; every other order event but the opening is `applyOrderChange`'s. */
+const STEP_TYPES = ['order.fired', 'kitchen.line_started', 'kitchen.line_ready', 'kitchen.line_recalled', 'order.line_served', 'order.line_noted'] as const;
+export type LineStep = Extract<OrderEvent, { type: (typeof STEP_TYPES)[number] }>;
+type LineEvent = Exclude<OrderEvent, OrderOpened | LineStep>;
+export const isLineStep = (ev: { type: string }): ev is LineStep => (STEP_TYPES as readonly string[]).includes(ev.type);
 type PaymentV2 = Extract<PaymentTaken, { schemaVersion: 2 }>;
 
+const TILL = ['cashier', 'waiter'];
+// Start, ready and recall (the kitchen plan's "Who can do what"): the kitchen, or a manager fixing a stuck ticket.
+// The `kitchen` role itself arrives in step 2; naming it here already is harmless.
+const KITCHEN = ['kitchen', 'manager'];
+
 /** D18: anyone who signs in on a tablet here (cashier or waiter) may change an open order, on any of its devices. */
-async function worksHere(c: pg.PoolClient, outletId: string, userId: string): Promise<boolean> {
+async function worksHere(c: pg.PoolClient, outletId: string, userId: string, roles: readonly string[] = TILL): Promise<boolean> {
   const r = await c.query(
     `SELECT 1 FROM app_user u JOIN user_outlet uo ON uo.user_id = u.id
-      WHERE u.id = $1 AND uo.outlet_id = $2 AND u.role IN ('cashier', 'waiter')`, [userId, outletId]);
+      WHERE u.id = $1 AND uo.outlet_id = $2 AND u.role = ANY($3::text[])`, [userId, outletId, roles]);
   return !!r.rowCount;
 }
 
@@ -89,7 +101,7 @@ async function visitOf(c: pg.PoolClient, p: DevicePrincipal, saleId: string): Pr
 async function visitEvents(c: pg.PoolClient, rootId: string): Promise<OrderEnvelope[]> {
   const r = await c.query(
     `SELECT device_id, seq::text AS seq, payload FROM sync_event
-      WHERE entity_id IN (SELECT id FROM sale WHERE order_root_id = $1) AND outcome = 'applied' AND type LIKE 'order.%'`, [rootId]);
+      WHERE entity_id IN (SELECT id FROM sale WHERE order_root_id = $1) AND outcome = 'applied' AND type = ANY($2::text[])`, [rootId, ORDER_EVENT_TYPES]);
   return r.rows.map((x) => ({ deviceId: x.device_id, seq: Number(x.seq), payload: { ...OrderEvent.parse(x.payload), saleId: rootId } }));
 }
 
@@ -101,10 +113,10 @@ async function closedLines(c: pg.PoolClient, rootId: string): Promise<(ClosedLin
 }
 
 /** A line whose add was turned away will never arrive: an event that needs it is refused rather than left waiting forever. */
-async function lineRefused(c: pg.PoolClient, rootId: string, lineId: string): Promise<boolean> {
+async function lineRefused(c: pg.PoolClient, rootId: string, lineIds: readonly string[]): Promise<boolean> {
   const r = await c.query(
     `SELECT 1 FROM sync_event WHERE entity_id IN (SELECT id FROM sale WHERE order_root_id = $1)
-        AND type = 'order.line_added' AND outcome = 'rejected' AND payload->>'lineId' = $2`, [rootId, lineId]);
+        AND type = 'order.line_added' AND outcome = 'rejected' AND payload->>'lineId' = ANY($2::text[]) LIMIT 1`, [rootId, lineIds]);
   return !!r.rowCount;
 }
 
@@ -188,7 +200,7 @@ export async function applyOrderChange(c: pg.PoolClient, p: DevicePrincipal, e: 
     if (fold.anomalies.some((a) => a.kind === 'line_conflict' && a.lineId === ev.lineId)) throw new Reject('line_conflict');
   } else if (ev.type !== 'order.moved' && ev.type !== 'order.discount_set') {
     if (!fold.lines.some((l) => l.lineId === ev.lineId)) {
-      if (await lineRefused(c, v.rootId, ev.lineId)) throw new Reject('line_rejected');
+      if (await lineRefused(c, v.rootId, [ev.lineId])) throw new Reject('line_rejected');
       throw new Defer('line_not_yet_received');
     }
     const settled = (await closedLines(c, v.rootId)).filter((r) => r.lineId === ev.lineId);
@@ -196,6 +208,84 @@ export async function applyOrderChange(c: pg.PoolClient, p: DevicePrincipal, e: 
     if (settled.length) throw new Reject('sale_void');
   }
   await writeOpen(c, p, v.rootId, fold, s, flags);
+  await writeLineState(c, v.rootId, fold);
+}
+
+/**
+ * Copies each line's note and prep from the fold onto every row of it in the visit (a line may have a row on a paid sale
+ * and one for its excess on a split). The fold stays the truth; the columns serve queries and reports. Writes only the
+ * rows that differ, and returns how many it wrote. The 0004 line guard lets these columns move on a closed sale's lines.
+ */
+async function writeLineState(c: pg.PoolClient, rootId: string, fold: OrderFold): Promise<number> {
+  const ls = fold.lines;
+  const r = await c.query(
+    `UPDATE sale_line l SET note = x.note, fired_round = x.round, started_at = x.started, ready_at = x.ready, served_at = x.served
+       FROM unnest($2::uuid[], $3::text[], $4::int[], $5::timestamptz[], $6::timestamptz[], $7::timestamptz[]) AS x(line_id, note, round, started, ready, served)
+      WHERE l.line_id = x.line_id AND l.sale_id IN (SELECT id FROM sale WHERE order_root_id = $1)
+        AND (l.note, l.fired_round, l.started_at, l.ready_at, l.served_at) IS DISTINCT FROM (x.note, x.round, x.started, x.ready, x.served)`,
+    [rootId, ls.map((l) => l.lineId), ls.map((l) => l.note), ls.map((l) => l.prep.fired?.round ?? null),
+     ls.map((l) => l.prep.startedAt), ls.map((l) => l.prep.readyAt), ls.map((l) => l.prep.servedAt)]);
+  return r.rowCount ?? 0;
+}
+
+/**
+ * Fire, start, ready, recall, serve and note (docs/kitchen-display-plan.md, rules 1 to 6). None of them changes money,
+ * totals or receipt numbers. Returns 'duplicate' for an event that finds the line already so (a second bump of a ready
+ * line, rule 4; a re-queued copy of a fire): success for its sender, and recorded like any applied event.
+ */
+export async function applyLineStep(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, ev: LineStep): Promise<'duplicate' | undefined> {
+  const v = await visitOf(c, p, ev.saleId);
+  const kitchen = ev.type.startsWith('kitchen.');
+  const ids = ev.type === 'order.fired' ? ev.lines.map((l) => l.lineId) : [ev.lineId];
+  if (!kitchen) {
+    // Rule 2 is for the kitchen's word on food that exists. Nobody sends, serves or notes a line of a voided sale.
+    const dead = await c.query(
+      `SELECT 1 FROM sale_line l JOIN sale s ON s.id = l.sale_id WHERE s.order_root_id = $1 AND l.line_id = ANY($2::uuid[])
+        GROUP BY l.line_id HAVING bool_and(s.status = 'void') LIMIT 1`, [v.rootId, ids]);
+    if (v.rootStatus === 'void' || dead.rowCount) throw new Reject('sale_void');
+  }
+  if (!(await worksHere(c, p.outletId, ev.by, kitchen ? KITCHEN : TILL))) throw new Reject(kitchen ? 'not_kitchen' : 'unknown_user');
+
+  const events = await visitEvents(c, v.rootId);
+  const before = foldOrder(v.rootId, events);
+  const byId = new Map(before.lines.map((l) => [l.lineId, l]));
+  if (ids.some((id) => !byId.has(id))) {
+    if (await lineRefused(c, v.rootId, ids)) throw new Reject('line_rejected');
+    throw new Defer('line_not_yet_received');
+  }
+  const line = byId.get(ids[0]!)!;
+  if (kitchen && !line.prep.fired) throw new Reject('not_fired'); // the kitchen is only ever shown fired lines
+
+  let duplicate = false;
+  switch (ev.type) {
+    case 'order.fired':
+      if (ids.some((id) => byId.get(id)!.prep.fired)) {
+        // A line is fired once. A re-queued copy of this very send (new seq, same payload) is the same send.
+        const same = await c.query(
+          `SELECT 1 FROM sync_event WHERE entity_id = $1 AND type = 'order.fired' AND outcome = 'applied' AND payload = $2::jsonb`,
+          [ev.saleId, JSON.stringify(e.payload)]);
+        if (!same.rowCount) throw new Reject('already_fired');
+        duplicate = true;
+      } else {
+        await c.query(
+          `INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          [e.eventId, p.tenantId, v.rootId, ev.round, ev.at, ev.by, p.deviceId]);
+      }
+      break;
+    case 'kitchen.line_started': duplicate = line.prep.startedAt !== null; break;
+    case 'kitchen.line_ready': duplicate = line.prep.readyAt !== null; break; // rule 4: first bump wins
+    case 'kitchen.line_recalled':
+      duplicate = line.prep.readyAt === null;
+      if (line.prep.readyAt && !inRecallWindow(line.prep.readyAt, ev.at)) throw new Reject('recall_too_late');
+      break;
+    case 'order.line_served': duplicate = line.prep.servedAt !== null; break;
+    case 'order.line_noted': duplicate = (ev.note === '' ? null : ev.note) === line.note; break;
+  }
+
+  const after = foldOrder(v.rootId, [...events, { deviceId: p.deviceId, seq: e.seq, payload: { ...ev, saleId: v.rootId } }]);
+  // A line write comes with a sale write (0004, order_visit): touch the root so other tablets pull the change.
+  if (await writeLineState(c, v.rootId, after)) await c.query('UPDATE sale SET flags = flags WHERE id = $1', [v.rootId]);
+  return duplicate ? 'duplicate' : undefined;
 }
 
 /** Locks the root of an order sale before the sale itself, so a payment and a line event never wait on each other in turn. */
@@ -210,6 +300,7 @@ const toFolded = (r: Record<string, any>): FoldedLine => ({
   lineId: r.line_id, itemId: r.item_id, name: r.name_snapshot, unitPaise: paise(Number(r.unit_price_paise)), gstRateBp: r.gst_rate_bp,
   qty: r.qty, addedBy: r.added_by, addedAt: r.added_at?.toISOString?.() ?? r.added_at,
   removedBy: r.removed_by, removedAt: r.removed_at ? (r.removed_at.toISOString?.() ?? r.removed_at) : null,
+  note: r.note, prep: UNFIRED, // a payment is checked on money only; prep never takes part
 });
 
 /**
@@ -219,7 +310,7 @@ const toFolded = (r: Record<string, any>): FoldedLine => ({
  */
 export async function payOrder(c: pg.PoolClient, p: DevicePrincipal, saleId: string, rootId: string, ev: PaymentV2, s: TradingSettings): Promise<string[]> {
   const rows = (await c.query(
-    `SELECT line_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, added_by, added_at, removed_by, removed_at
+    `SELECT line_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, added_by, added_at, removed_by, removed_at, note
        FROM sale_line WHERE sale_id = $1`, [saleId])).rows;
   const view: OrderFold = { saleId, opened: null, tableId: null, lines: rows.map(toFolded), discount: null, anomalies: [] };
 
@@ -230,7 +321,7 @@ export async function payOrder(c: pg.PoolClient, p: DevicePrincipal, saleId: str
     const fold = foldOrder(rootId, await visitEvents(c, rootId));
     for (const id of check.missing) {
       if (fold.lines.some((l) => l.lineId === id)) throw new Reject('line_not_on_sale');
-      if (await lineRefused(c, rootId, id)) throw new Reject('line_rejected');
+      if (await lineRefused(c, rootId, [id])) throw new Reject('line_rejected');
     }
     throw new Defer('line_not_yet_received');
   }
@@ -272,5 +363,7 @@ export async function payOrder(c: pg.PoolClient, p: DevicePrincipal, saleId: str
 
 /** After a payment: whatever the visit holds that no closed sale took goes on its open sale (a new `late_lines` split). */
 export async function settleVisit(c: pg.PoolClient, p: DevicePrincipal, rootId: string, s: TradingSettings): Promise<void> {
-  await writeOpen(c, p, rootId, foldOrder(rootId, await visitEvents(c, rootId)), s, []);
+  const fold = foldOrder(rootId, await visitEvents(c, rootId));
+  await writeOpen(c, p, rootId, fold, s, []);
+  await writeLineState(c, rootId, fold); // a split's new rows carry their line's note and prep
 }

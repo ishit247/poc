@@ -51,12 +51,24 @@ export const SaleCreated = z.object({
   .refine((e) => e.totalPaise === e.subtotalPaise - e.discountPaise + e.taxPaise + e.roundOffPaise, { message: 'total must equal subtotal - discount + tax + round-off' })
   .refine((e) => (e.discount === null) === (e.discountPaise === 0), { message: 'a discount and its amount go together' });
 
-// Schema versions are per event type: an event's version is the version of ITS shape. Types that never changed stay
-// at 1, `payment.taken` exists as 1 and 2, and the phase 12 order events start at 2 (PLAN 7.8, N-1: the server keeps
-// accepting every version listed here). EVENT_SCHEMA_VERSION is what today's tablet writes for unchanged types.
-export const ORDER_SCHEMA_VERSION = 2;
+// Schema versions: types that never changed stay at 1 and `payment.taken` exists as 1 and 2. The running-order events
+// are versioned as one family: they started at 2 (phase 12) and are 3 since the kitchen screen (phase 13,
+// docs/kitchen-display-plan.md), which added an optional `note` to `order.line_added` and the kitchen events below.
+// Every other order event kept its v2 shape, so each order event type accepts 2 and 3 (PLAN 7.8, N-1: an offline tablet
+// on the old build still pushes its outbox); the events new in 3 exist only as 3. EVENT_SCHEMA_VERSION is what today's
+// tablet writes for the unchanged non-order types, ORDER_SCHEMA_VERSION for order events, ORDER_PAYMENT_VERSION for the
+// payment of a running order (its shape did not change in 3).
+export const ORDER_SCHEMA_VERSION = 3;
+export const ORDER_PAYMENT_VERSION = 2;
+const orderVersion = z.union([z.literal(2), z.literal(ORDER_SCHEMA_VERSION)]);
+const sinceV3 = z.literal(3);
 const businessDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const deviceTime = z.string().datetime({ offset: true });
+
+// A line's kitchen note ("no onion"), rule 6 of the kitchen plan: plain text, no control characters (a newline or an
+// escape would break a ticket's layout), at most LINE_NOTE_MAX characters. No effect on price, GST or totals.
+export const LINE_NOTE_MAX = 80; // the CHECK on sale_line.note in 0004
+const noteText = z.string().trim().max(LINE_NOTE_MAX).regex(/^[^\p{Cc}]*$/u, { message: 'a note is plain text' });
 
 const paymentFields = {
   type: z.literal('payment.taken'),
@@ -89,7 +101,7 @@ const PaymentTakenV1 = z.object({ ...paymentFields, schemaVersion: z.literal(EVE
 const PaymentTakenV2 = z
   .object({
     ...paymentFields,
-    schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+    schemaVersion: z.literal(ORDER_PAYMENT_VERSION),
     // In the order the cashier saw them: the discount is split in this order (checkPayment), so ties land alike everywhere.
     lines: z
       .array(z.object({ lineId: uuid, qty: z.number().int().min(1).max(QTY_CAP_MAX), discountPaise: lineDiscount }))
@@ -109,7 +121,7 @@ export const PaymentTaken = z.discriminatedUnion('schemaVersion', [PaymentTakenV
 /** Opens an empty order on a table. Lines arrive as `order.line_added`. */
 export const OrderOpened = z.object({
   type: z.literal('order.opened'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   tableId: uuid,
   createdBy: uuid,
@@ -118,10 +130,13 @@ export const OrderOpened = z.object({
   menuVersion: z.number().int().nonnegative(),
 });
 
-/** `lineId` is a client uuid: a second add with the same lineId is the same line, never a new one. */
+/**
+ * `lineId` is a client uuid: a second add with the same lineId is the same line, never a new one. `note` (v3 only) is
+ * the line's kitchen note; absent means none. A v2 tablet cannot write one, so a v2 add carrying a note is refused.
+ */
 export const OrderLineAdded = z.object({
   type: z.literal('order.line_added'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   lineId: uuid,
   itemId: uuid,
@@ -129,14 +144,15 @@ export const OrderLineAdded = z.object({
   unitPaise: paiseInt,
   gstRateBp: z.number().int().min(0).max(10000),
   qty: z.number().int().min(1).max(QTY_CAP_MAX),
+  note: noteText.min(1).optional(),
   by: uuid,
   at: deviceTime,
-});
+}).refine((e) => e.note === undefined || e.schemaVersion === 3, { message: 'a note needs schema version 3' });
 
 /** Sets a line's quantity (absolute, not a delta). Removing a line is `order.line_removed`, never qty 0. */
 export const OrderLineChanged = z.object({
   type: z.literal('order.line_changed'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   lineId: uuid,
   qty: z.number().int().min(1).max(QTY_CAP_MAX),
@@ -147,7 +163,7 @@ export const OrderLineChanged = z.object({
 /** Soft removal: the line is kept with who removed it and when, so reports can show it. Final. */
 export const OrderLineRemoved = z.object({
   type: z.literal('order.line_removed'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   lineId: uuid,
   by: uuid,
@@ -157,7 +173,7 @@ export const OrderLineRemoved = z.object({
 /** Moves the order to another table of the same outlet. Informational; the latest move wins. */
 export const OrderMoved = z.object({
   type: z.literal('order.moved'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   tableId: uuid,
   by: uuid,
@@ -171,7 +187,7 @@ export const OrderMoved = z.object({
  */
 export const OrderDiscountSet = z.object({
   type: z.literal('order.discount_set'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   onSaleId: uuid,
   discount: BillDiscount.nullable(),
@@ -187,10 +203,55 @@ export const OrderDiscountSet = z.object({
  */
 export const OrderVoided = z.object({
   type: z.literal('order.voided'),
-  schemaVersion: z.literal(ORDER_SCHEMA_VERSION),
+  schemaVersion: orderVersion,
   saleId: uuid,
   voidedBy: uuid,
   reason: z.string().trim().min(1).max(200),
+  at: deviceTime,
+});
+
+// --- The kitchen (phase 13, docs/kitchen-display-plan.md). New in v3. These never touch money, totals or receipt
+// numbers: they are prep state on lines the order events made, folded with them (order.ts) and idempotent like them.
+
+/**
+ * The counter or a waiter sends lines to the kitchen as round `round` of the order (numbered by the sender). Each line
+ * says the quantity and note the sender saw, which is what the kitchen was told: a later change, removal or note shows
+ * against it (rules 1 and 6), whatever the device clocks say. A line is fired once; the server refuses a second fire.
+ */
+export const OrderFired = z.object({
+  type: z.literal('order.fired'),
+  schemaVersion: sinceV3,
+  saleId: uuid,
+  round: z.number().int().min(1),
+  lines: z
+    .array(z.object({ lineId: uuid, qty: z.number().int().min(1).max(QTY_CAP_MAX), note: noteText.min(1).nullable() }))
+    .min(1)
+    .refine((ls) => new Set(ls.map((l) => l.lineId)).size === ls.length, { message: 'a line is sent once per round' }),
+  by: uuid,
+  at: deviceTime,
+});
+
+/** One step of one line's prep. `saleId` is the visit's root, as for line events. */
+const lineStep = <T extends string>(type: T) =>
+  z.object({ type: z.literal(type), schemaVersion: sinceV3, saleId: uuid, lineId: uuid, by: uuid, at: deviceTime });
+
+/** The kitchen began cooking a fired line (optional: a station may go straight to ready). */
+export const KitchenLineStarted = lineStep('kitchen.line_started');
+/** The kitchen finished a fired line. A ticket's "bump" is one of these per line. */
+export const KitchenLineReady = lineStep('kitchen.line_ready');
+/** Undoes a ready within RECALL_WINDOW_MS (order.ts): a wrong bump is the commonest kitchen mistake. */
+export const KitchenLineRecalled = lineStep('kitchen.line_recalled');
+/** The counter or a waiter handed the line to the customer. */
+export const OrderLineServed = lineStep('order.line_served');
+
+/** Sets a line's note, absolute like `order.line_changed`; an empty note clears it. */
+export const OrderLineNoted = z.object({
+  type: z.literal('order.line_noted'),
+  schemaVersion: sinceV3,
+  saleId: uuid,
+  lineId: uuid,
+  note: noteText,
+  by: uuid,
   at: deviceTime,
 });
 
@@ -237,14 +298,23 @@ export const SaleVoided = z.object({
 export const OutboxEvent = z.discriminatedUnion('type', [
   SaleCreated, PaymentTaken, PrintReprinted, ShiftOpened, ShiftClosed, SaleVoided,
   OrderOpened, OrderLineAdded, OrderLineChanged, OrderLineRemoved, OrderMoved, OrderDiscountSet, OrderVoided,
+  OrderFired, KitchenLineStarted, KitchenLineReady, KitchenLineRecalled, OrderLineServed, OrderLineNoted,
 ]);
-export const OrderEvent = z.discriminatedUnion('type', [OrderOpened, OrderLineAdded, OrderLineChanged, OrderLineRemoved, OrderMoved, OrderDiscountSet]);
+/** The events a running order is folded from (order.ts). Not `order.voided`: like a payment it closes a sale. */
+export const OrderEvent = z.discriminatedUnion('type', [
+  OrderOpened, OrderLineAdded, OrderLineChanged, OrderLineRemoved, OrderMoved, OrderDiscountSet,
+  OrderFired, KitchenLineStarted, KitchenLineReady, KitchenLineRecalled, OrderLineServed, OrderLineNoted,
+]);
+/** Their type names, for selecting a visit's events from the ledger (a `LIKE 'order.%'` would take `order.voided` too). */
+export const ORDER_EVENT_TYPES: readonly string[] = OrderEvent.options.map((o) => o.shape.type.value);
 export type OrderOpened = z.infer<typeof OrderOpened>;
 export type OrderLineAdded = z.infer<typeof OrderLineAdded>;
 export type OrderLineChanged = z.infer<typeof OrderLineChanged>;
 export type OrderLineRemoved = z.infer<typeof OrderLineRemoved>;
 export type OrderMoved = z.infer<typeof OrderMoved>;
 export type OrderDiscountSet = z.infer<typeof OrderDiscountSet>;
+export type OrderFired = z.infer<typeof OrderFired>;
+export type OrderLineNoted = z.infer<typeof OrderLineNoted>;
 export type OrderEvent = z.infer<typeof OrderEvent>;
 export type SaleVoided = z.infer<typeof SaleVoided>;
 export type OrderVoided = z.infer<typeof OrderVoided>;

@@ -11,6 +11,11 @@
 //   4. A removal is final. A line is never deleted from the fold; it is marked removed.
 //   5. Disagreements that should not happen (two different adds with one lineId, two different opens for one sale)
 //      resolve to the earliest event and are reported as anomalies, never silently merged.
+//   6. Kitchen prep (phase 13, docs/kitchen-display-plan.md) is state on a line, never money. A line's first fire is
+//      its round; start and serve are first-wins; ready and recall toggle in the total order of rule 2 (the kitchen
+//      tablet that bumps is the one that recalls, and its own clock never runs backwards). A note follows rule 3,
+//      like a quantity: `order.line_noted` overrides the add's note, the latest wins. Prep events on a removed line or
+//      a void order still fold: the food may exist.
 import { totals, type CartLine, type CartTotals } from './cart.ts';
 import { paise, type DiscountRule, type Paise } from './money.ts';
 import type { BillDiscount, OrderEvent, OrderLineAdded, OrderOpened } from './events.ts';
@@ -29,7 +34,18 @@ export interface FoldedLine extends CartLine {
   addedAt: string;
   removedBy: string | null;
   removedAt: string | null;
+  note: string | null; // the kitchen note, rule 6
+  prep: LinePrep;
 }
+
+/** Where a line is in the kitchen. `fired` is what the kitchen was told: the round, and the quantity and note then. */
+export interface LinePrep {
+  fired: { round: number; at: string; by: string; qty: number; note: string | null } | null;
+  startedAt: string | null;
+  readyAt: string | null;
+  servedAt: string | null;
+}
+export const UNFIRED: LinePrep = Object.freeze({ fired: null, startedAt: null, readyAt: null, servedAt: null });
 
 export type OrderAnomaly =
   | { kind: 'open_conflict' } // a second order.opened for this sale, with different content
@@ -66,8 +82,11 @@ function canonical(v: unknown): string {
   return JSON.stringify(v);
 }
 
-/** What a line IS (item, price, qty, sale), not who wrote it when: a re-queued copy of an add is still the same line. */
-const addContent = ({ at: _at, by: _by, ...what }: OrderLineAdded) => canonical(what);
+/**
+ * What a line IS (item, price, qty, note, sale), not who wrote it when or in which schema version: a re-queued copy of
+ * an add is still the same line, and so is a v2 add and a v3 add without a note.
+ */
+const addContent = ({ at: _at, by: _by, schemaVersion: _v, note, ...what }: OrderLineAdded) => canonical({ ...what, note: note ?? null });
 
 /**
  * Folds the events of ONE sale into its lines. Throws on input that no honest device can produce: an event for
@@ -90,6 +109,13 @@ export function foldOrder(saleId: string, events: readonly OrderEnvelope[]): Ord
   const adds = new Map<string, OrderLineAdded>();
   const qty = new Map<string, number>();
   const removed = new Map<string, { by: string; at: string }>();
+  const notes = new Map<string, string | null>();
+  const prep = new Map<string, LinePrep>();
+  const prepOf = (lineId: string): LinePrep => {
+    let x = prep.get(lineId);
+    if (!x) prep.set(lineId, (x = { ...UNFIRED }));
+    return x;
+  };
   const anomalies: OrderAnomaly[] = [];
   const lineConflicts = new Set<string>();
 
@@ -120,10 +146,37 @@ export function foldOrder(saleId: string, events: readonly OrderEnvelope[]): Ord
       case 'order.discount_set':
         discount = { rule: p.discount, onSaleId: p.onSaleId, by: p.by, at: p.at };
         break;
+      case 'order.line_noted':
+        notes.set(p.lineId, p.note === '' ? null : p.note); // sorted, so the last one set is the latest
+        break;
+      case 'order.fired':
+        for (const l of p.lines) {
+          const x = prepOf(l.lineId);
+          if (!x.fired) x.fired = { round: p.round, at: p.at, by: p.by, qty: l.qty, note: l.note };
+        }
+        break;
+      case 'kitchen.line_started': {
+        const x = prepOf(p.lineId);
+        if (!x.startedAt) x.startedAt = p.at;
+        break;
+      }
+      case 'kitchen.line_ready': {
+        const x = prepOf(p.lineId);
+        if (!x.readyAt) x.readyAt = p.at; // a second bump of a ready line changes nothing (rule 4)
+        break;
+      }
+      case 'kitchen.line_recalled':
+        prepOf(p.lineId).readyAt = null;
+        break;
+      case 'order.line_served': {
+        const x = prepOf(p.lineId);
+        if (!x.servedAt) x.servedAt = p.at;
+        break;
+      }
     }
   }
 
-  const orphans = [...new Set([...qty.keys(), ...removed.keys()])].filter((id) => !adds.has(id)).sort();
+  const orphans = [...new Set([...qty.keys(), ...removed.keys(), ...notes.keys(), ...prep.keys()])].filter((id) => !adds.has(id)).sort();
   for (const lineId of orphans) anomalies.push({ kind: 'orphan', lineId });
 
   const lines: FoldedLine[] = [...adds.values()].map((a) => {
@@ -131,6 +184,7 @@ export function foldOrder(saleId: string, events: readonly OrderEnvelope[]): Ord
     return {
       lineId: a.lineId, itemId: a.itemId, name: a.name, unitPaise: paise(a.unitPaise), gstRateBp: a.gstRateBp,
       qty: qty.get(a.lineId) ?? a.qty, addedBy: a.by, addedAt: a.at, removedBy: r?.by ?? null, removedAt: r?.at ?? null,
+      note: notes.has(a.lineId) ? notes.get(a.lineId)! : a.note ?? null, prep: prep.get(a.lineId) ?? UNFIRED,
     };
   });
 
@@ -138,6 +192,29 @@ export function foldOrder(saleId: string, events: readonly OrderEnvelope[]): Ord
 }
 
 export const liveLines = (f: OrderFold): FoldedLine[] => f.lines.filter((l) => l.removedAt === null);
+
+/**
+ * The add-merge rule (phase 12): adding `itemId` with `note` raises this line's quantity rather than making a new line
+ * only if it is a live line of the same item, with the same note, that the kitchen has not been sent. A noted line never
+ * merges with an unnoted one or another note (kitchen rule 6), and more of a fired dish is a new line for the next round.
+ * Mirror: the tablet's `addToOrder` (apps/counter/src/order.ts), which also merges only into its own device's lines.
+ */
+export const mergesInto = (l: FoldedLine, itemId: string, note: string | null): boolean =>
+  l.removedAt === null && l.itemId === itemId && l.note === note && l.prep.fired === null;
+
+/**
+ * What changed on a fired line since the kitchen was told (kitchen rules 1 and 6), or null for a line never fired.
+ * The kitchen board flashes a cancelled line, a quantity change (`qtyDelta`, e.g. -1) and a changed note until acknowledged.
+ */
+export function sinceFired(l: FoldedLine): { cancelled: boolean; qtyDelta: number; noteChanged: boolean } | null {
+  const f = l.prep.fired;
+  return f && { cancelled: l.removedAt !== null, qtyDelta: l.qty - f.qty, noteChanged: l.note !== f.note };
+}
+
+/** A wrong bump can be recalled for this long after the ready (kitchen plan). */
+export const RECALL_WINDOW_MS = 2 * 60_000;
+/** Whether a recall at `at` is still in time for the ready at `readyAt` (device times). Mirror: ingest `applyLineStep`. */
+export const inRecallWindow = (readyAt: string, at: string): boolean => Date.parse(at) - Date.parse(readyAt) <= RECALL_WINDOW_MS;
 
 /**
  * The discount saved for the visit's open sale `openSaleId`, or null. One set on an earlier sale of the visit (paid since,
