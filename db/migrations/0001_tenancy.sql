@@ -45,6 +45,9 @@ CREATE TABLE counter (
   tenant_id      uuid NOT NULL REFERENCES tenant(id),
   outlet_id      uuid NOT NULL,
   code           text NOT NULL,
+  -- A till sells; a kitchen tablet only shows fired orders and sends prep events (docs/kitchen-display-plan.md). Fixed
+  -- at creation: the staff a tablet pulls and the events ingest accepts from it follow from this.
+  kind           text NOT NULL DEFAULT 'till' CHECK (kind IN ('till', 'kitchen')),
   printer_config jsonb NOT NULL DEFAULT '{}',
   UNIQUE (tenant_id, id),
   UNIQUE (outlet_id, code),
@@ -76,9 +79,9 @@ CREATE TABLE app_user (
   tenant_id     uuid NOT NULL REFERENCES tenant(id),
   name          text NOT NULL,
   pin_verifier  text NOT NULL,
-  role          text NOT NULL CHECK (role IN ('waiter', 'cashier', 'manager')),
+  role          text NOT NULL CHECK (role IN ('waiter', 'cashier', 'kitchen', 'manager')),
   active        boolean NOT NULL DEFAULT true,
-  -- Web login is for managers only; cashiers and waiters sign in with a PIN on a device.
+  -- Web login is for managers only; cashiers and waiters sign in with a PIN on a till, kitchen staff on a kitchen tablet.
   email         text,
   password_hash text,
   -- Versioned (trigger added in 0003) so a PIN change or deactivation reaches devices by pull.

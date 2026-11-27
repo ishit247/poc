@@ -45,7 +45,8 @@ async function blockers(c: pg.PoolClient, outletId: string, date: string): Promi
       ORDER BY s.business_date, s.created_at_device LIMIT 50`, [outletId, date]);
   const devices = await c.query(
     `SELECT d.id, d.label, c.code AS counter, d.last_seen_at AS "lastSeenAt", d.outbox_pending AS "outboxPending",
-            COALESCE(d.outbox_pending, 0) > 0 AS blocking
+            -- A kitchen tablet's unsent bumps move no money, so they never hold the day open.
+            COALESCE(d.outbox_pending, 0) > 0 AND c.kind = 'till' AS blocking
        FROM device d JOIN counter c ON c.id = d.counter_id
       WHERE d.outlet_id = $1 AND d.revoked_at IS NULL ORDER BY c.code, d.enrolled_at`, [outletId]);
   return { openShifts: shifts.rows, openSales: open.rows[0].n, openOrders: orders.rows.map((r) => ({ ...r, totalPaise: Number(r.totalPaise) })), devices: devices.rows };

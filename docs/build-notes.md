@@ -92,6 +92,7 @@ still open, and a trap that cost time once. Active phases keep their own file (p
 
 | Area | Gap |
 |---|---|
+| Tests | `platform-impersonation.test.ts` "the grant lasts 30 minutes at most" is timing-sensitive: it failed once in a full API run (2026-11-28, measured 30.00002 minutes) and passed alone. Not fixed; the check needs a tolerance or a server-side clock |
 | Tablet | `navigator.storage.persist()` is never called, and storage durability is unchecked on a real tablet |
 | Tablet | Offline lock (done 2026-11-15, `apps/counter/src/lock.ts`) trusts the tablet's clock; a clock set back is caught only if it goes before the last contact (by more than a day). While locked, a cashier cannot close their drawer on the tablet either (a manager can force-close it) |
 | Manager UI | Done 2026-11-15: manager Settings tab (`apps/counter/src/manager/Settings.tsx`) for selling rules, logo, and per-outlet address/FSSAI/GST. Checked in Edge at 1024 and 820 wide only (`browser-settings.mjs` 25/25); not on a real tablet or Safari/Firefox. Logo is uploaded as picked (PNG/JPEG/WebP, 256 KB), not resized. Added `GET /settings/logo` (manager's own tenant) and address/FSSAI/GST fields on `/me` |

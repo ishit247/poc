@@ -68,6 +68,8 @@ for (const t of Object.values(SEED)) {
     const counters = await client.query(
       "INSERT INTO counter (tenant_id, outlet_id, code) VALUES ($1, $2, 'C1'), ($1, $2, 'C2') RETURNING id", [t.id, outletId]);
     counterIds.push(counters.rows.map((r: { id: string }) => r.id));
+    // A kitchen tablet's counter (docs/kitchen-display-plan.md step 2): no receipts, no shifts, no menu rules.
+    await client.query("INSERT INTO counter (tenant_id, outlet_id, code, kind) VALUES ($1, $2, 'K1', 'kitchen')", [t.id, outletId]);
     // Placeholder credential: this device cannot authenticate (no secret is known for it).
     const dev = await client.query(
       'INSERT INTO device (tenant_id, outlet_id, counter_id, credential_hash) VALUES ($1, $2, $3, $4) RETURNING id',
@@ -85,9 +87,9 @@ for (const t of Object.values(SEED)) {
       `INSERT INTO manager_invite (tenant_id, user_id, token_hash, admin_id, created_at, expires_at, used_at)
        VALUES ($1, $2, $3, '00000000-0000-0000-0000-000000000000', now() - interval '1 day', now() + interval '2 days', now() - interval '1 hour')`,
       [t.id, u.rows[0].id, sha256(newSecret())]);
-    // Cashier and waiter: PIN only, no web login (no email / password).
+    // Cashier, waiter and kitchen: PIN only, no web login (no email / password).
     const staff: Record<string, string> = {};
-    for (const role of ['cashier', 'waiter'] as const) {
+    for (const role of ['cashier', 'waiter', 'kitchen'] as const) {
       const s = await client.query(
         "INSERT INTO app_user (tenant_id, name, pin_verifier, role) VALUES ($1, $2, $3, $4) RETURNING id",
         [t.id, `${o} ${role}`, pinHash, role]);

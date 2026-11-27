@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from './api.ts';
 import { t, useT } from '../i18n.ts';
 
-interface OutletWithCounters { id: string; name: string; counters: { id: string; code: string }[] }
+interface OutletWithCounters { id: string; name: string; counters: { id: string; code: string; kind: 'till' | 'kitchen' }[] }
 
 // Shown on a blank tablet after a manager signs in: pick the counter, get a one-use code, and either enrol this
 // tablet with it straight away or read it out for another one. The session token stays in memory.
@@ -22,7 +22,9 @@ export function EnrolCodeMaker({ token, onUseCode, onBack }: { token: string; on
   useEffect(() => {
     void api('/me', token).then((r) => {
       if (r.status !== 200) { setError(t('Could not load your outlets.')); return; }
-      const list = r.body.outlets as OutletWithCounters[];
+      // Tills only until this build has the kitchen board (docs/kitchen-display-plan.md step 5): a tablet enrolled to a
+      // kitchen counter would open the till screen, and the server refuses every sale from it (wrong_device_kind).
+      const list = (r.body.outlets as OutletWithCounters[]).map((o) => ({ ...o, counters: o.counters.filter((k) => k.kind === 'till') }));
       setOutlets(list);
       const first = list[0];
       if (first) { setOutletId(first.id); setCounterId(first.counters[0]?.id ?? ''); }

@@ -18,6 +18,7 @@ import {
 import { audit } from './audit.js';
 import type { DevicePrincipal, Envelope } from './ingest.js';
 import { Defer, Reject } from './sync-outcome.js';
+import { TABLET_ROLES } from './scope.js';
 
 const SKEW_MS = 5 * 60_000;
 const MODES: GstRounding[] = ['half_up', 'up', 'down'];
@@ -30,10 +31,11 @@ type LineEvent = Exclude<OrderEvent, OrderOpened | LineStep>;
 export const isLineStep = (ev: { type: string }): ev is LineStep => (STEP_TYPES as readonly string[]).includes(ev.type);
 type PaymentV2 = Extract<PaymentTaken, { schemaVersion: 2 }>;
 
-const TILL = ['cashier', 'waiter'];
-// Start, ready and recall (the kitchen plan's "Who can do what"): the kitchen, or a manager fixing a stuck ticket.
-// The `kitchen` role itself arrives in step 2; naming it here already is harmless.
-const KITCHEN = ['kitchen', 'manager'];
+// Whose name an event may carry: who signs in on a tablet of the kind that may send it (ingest.ts lets start, ready and
+// recall come only from a kitchen tablet). A manager does not sign in on a tablet, so a manager fixing a stuck ticket
+// needs a route of its own, later.
+const TILL = TABLET_ROLES.till;
+const KITCHEN = TABLET_ROLES.kitchen;
 
 /** D18: anyone who signs in on a tablet here (cashier or waiter) may change an open order, on any of its devices. */
 async function worksHere(c: pg.PoolClient, outletId: string, userId: string, roles: readonly string[] = TILL): Promise<boolean> {

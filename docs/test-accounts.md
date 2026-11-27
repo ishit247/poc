@@ -24,7 +24,7 @@ Use `pnpm run ...`, never bare `pnpm up` (that is `pnpm update`).
 
 ## Tenants
 
-| Tenant | Subdomain | Id | Outlets (each has counters C1, C2) |
+| Tenant | Subdomain | Id | Outlets (each has tills C1, C2 and a kitchen counter K1) |
 |---|---|---|---|
 | Taste Pure Veg (A) | `taste-pure-veg` | `00000000-0000-4000-8000-00000000000a` | Taste Pure Veg - veg menu only |
 | Jaika Restaurant (B) | `jaika-restaurant` | `00000000-0000-4000-8000-00000000000b` | Jaika Restaurant - whole menu card |
@@ -46,6 +46,10 @@ Shared password for every web login: `dev-password-123`. Shared staff PIN: `4829
 | `manager@jaika.test` | manager | email + password | Jaika Restaurant |
 | "Cashier" | cashier | PIN `482913`, on an enrolled tablet | Jaika Restaurant |
 | "Waiter 1" / "Waiter 2" | waiter | PIN `482913`, on an enrolled tablet | Jaika Restaurant |
+| "Kitchen" | kitchen | PIN `482913`, on a tablet enrolled to K1 only | each restaurant |
+
+K1 is hidden from the enrolment-code picker until the kitchen board is built (docs/kitchen-display-plan.md step 5). The test
+fixture (`up:fresh:test`) has the same shape: every outlet has K1 and a "<outlet> kitchen" user.
 
 Managers see only their own restaurant, so signing in as `a1` and looking for Jaika data is a valid isolation check.
 

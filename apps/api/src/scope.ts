@@ -10,12 +10,21 @@ export type ScopeRule =
   | 'own-orders' // orders: waiter = their own open orders; cashier = open orders at their outlets plus their own shift's; manager = their outlets
   | 'platform'; // super-admin console, outside tenant scope
 
-export type Role = 'manager' | 'cashier' | 'waiter';
+export type Role = 'manager' | 'cashier' | 'waiter' | 'kitchen';
+
+export type CounterKind = 'till' | 'kitchen';
+
+/**
+ * Who signs in by PIN on a tablet of each kind: whose verifier the tablet pulls (sync.ts) and whose name an event from it
+ * may carry (order-ingest.ts). A manager never signs in by PIN. Only a till hands out server sessions (auth.ts
+ * pin-signin, for online orders); the kitchen board needs none, its device credential pulls and pushes.
+ */
+export const TABLET_ROLES: Record<CounterKind, readonly Role[]> = { till: ['cashier', 'waiter'], kitchen: ['kitchen'] };
 
 export type Permission =
   | 'manager' // manager only
   | 'till' // takes payment: cashier or manager
-  | 'staff' // takes orders: waiter, cashier or manager
+  | 'staff' // takes orders: waiter, cashier or manager (never the kitchen)
   | 'device' // enrolled device credential
   | 'platform-owner' // console: owner only
   | 'platform-any'; // console: owner or support
@@ -31,7 +40,7 @@ export type Principal =
   // userId is the nil uuid, outletIds is every outlet of the tenant). auth.ts refuses every method but GET/HEAD for it.
   | { kind: 'user'; tenantId: string; userId: string; role: Role; outletIds: string[]; sessionId: string; deviceId: string | null; support?: { impersonationId: string } }
   // revokedAt is set only on a route that opted in with allowRevokedDevice (the push endpoint).
-  | { kind: 'device'; tenantId: string; deviceId: string; outletId: string; counterId: string; revokedAt: Date | null };
+  | { kind: 'device'; tenantId: string; deviceId: string; outletId: string; counterId: string; counterKind: CounterKind; revokedAt: Date | null };
 
 declare module 'fastify' {
   interface FastifyContextConfig {

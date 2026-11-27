@@ -27,21 +27,21 @@ class Tab {
   seq = 0;
   receipt = 0;
   constructor(readonly app: App, readonly cred: string, readonly deviceId: string, readonly outletId: string,
-              readonly cashierId: string, readonly waiterId: string, readonly managerId: string, readonly teaId: string) {}
+              readonly cashierId: string, readonly waiterId: string, readonly kitchenId: string, readonly managerId: string, readonly teaId: string) {}
 
-  static async enrol(app: App, email = 'a1@example.test', outletName = 'School 1 Canteen'): Promise<Tab> {
+  /** A tablet enrolled to counter `counter`: C1 is a till, K1 the outlet's kitchen counter (seed-test.ts). */
+  static async enrol(app: App, counter: 'C1' | 'K1' = 'C1', email = 'a1@example.test', outletName = 'School 1 Canteen'): Promise<Tab> {
     const mgr = (await app.inject({ method: 'POST', url: '/login', headers: { host: hostFor(A) }, payload: { email, password: 'dev-password-123' } })).json().token as string;
     const o = await withTenant(A, async (c) =>
-      (await c.query(`SELECT o.id, (SELECT id FROM counter WHERE outlet_id = o.id AND code = 'C1') AS counter_id FROM outlet o WHERE o.name = $1`, [outletName])).rows[0]);
+      (await c.query(`SELECT o.id, (SELECT id FROM counter WHERE outlet_id = o.id AND code = $2) AS counter_id FROM outlet o WHERE o.name = $1`, [outletName, counter])).rows[0]);
     const code = (await app.inject({ method: 'POST', url: '/enrolment-codes', headers: bearer(mgr), payload: { outletId: o.id, counterId: o.counter_id } })).json().code;
     const cred = (await app.inject({ method: 'POST', url: '/enrol', payload: { code } })).json().credential as string;
     const id = (sql: string, args: unknown[]) => withTenant(A, async (c) => (await c.query(sql, args)).rows[0].id as string);
-    return new Tab(app, cred, cred.split('.')[1]!, o.id,
-      await id('SELECT id FROM app_user WHERE name = $1', [`${outletName} cashier`]),
-      await id('SELECT id FROM app_user WHERE name = $1', [`${outletName} waiter`]),
-      await id('SELECT id FROM app_user WHERE name = $1', [`${outletName} manager`]),
+    const user = (role: string) => id('SELECT id FROM app_user WHERE name = $1', [`${outletName} ${role}`]);
+    return new Tab(app, cred, cred.split('.')[1]!, o.id, await user('cashier'), await user('waiter'), await user('kitchen'), await user('manager'),
       await id("SELECT id FROM item WHERE name = 'Tea'", []));
   }
+  static kitchen(app: App): Promise<Tab> { return Tab.enrol(app, 'K1'); }
 
   async newTable(): Promise<string> {
     return withTenant(A, async (c) => (await c.query(
@@ -68,7 +68,7 @@ class Tab {
     return this.ev({ type: 'order.fired', schemaVersion: 3, saleId, round, lines: lines.map(([lineId, qty, note]) => ({ lineId, qty, note })), by, at: tick() });
   }
   step(type: string, saleId: string, lineId: string, o: { by?: string; at?: string } = {}) {
-    return this.ev({ type, schemaVersion: 3, saleId, lineId, by: o.by ?? this.managerId, at: o.at ?? tick() });
+    return this.ev({ type, schemaVersion: 3, saleId, lineId, by: o.by ?? this.kitchenId, at: o.at ?? tick() });
   }
   served(saleId: string, lineId: string) { return this.step('order.line_served', saleId, lineId, { by: this.waiterId }); }
   noted(saleId: string, lineId: string, note: string) {
@@ -111,12 +111,14 @@ async function ledgerFold(rootId: string) {
 test('kitchen: a noted line is fired, started, readied and served; the columns follow and the money does not move', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
   const [s, l1] = ids(2);
   assert.deepEqual(statuses(await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 2, 'No onion')])), ['applied', 'applied']);
   assert.deepEqual(await rows(s!, l1!), [{ status: 'open', note: 'No onion', round: null, started: false, ready: false, served: false }], 'the add writes the note');
   const before = await money(s!);
-  const r = await t.push([t.fire(s!, 1, [[l1!, 2, 'No onion']]), t.step('kitchen.line_started', s!, l1!), t.step('kitchen.line_ready', s!, l1!), t.served(s!, l1!)]);
-  assert.deepEqual(statuses(r), Array(4).fill('applied'));
+  assert.deepEqual(statuses(await t.push([t.fire(s!, 1, [[l1!, 2, 'No onion']])])), ['applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_started', s!, l1!), k.step('kitchen.line_ready', s!, l1!)])), ['applied', 'applied']);
+  assert.deepEqual(statuses(await t.push([t.served(s!, l1!)])), ['applied']);
   assert.deepEqual(await rows(s!, l1!), [{ status: 'open', note: 'No onion', round: 1, started: true, ready: true, served: true }]);
   assert.deepEqual(await money(s!), before, 'prep changes no money and no flags');
   const fire = await withTenant(A, async (c) => (await c.query('SELECT round, fired_by, device_id FROM order_fire WHERE sale_id = $1', [s])).rows);
@@ -141,7 +143,7 @@ test('kitchen: a retried event is a duplicate; a re-queued copy of a fire is a d
 test('kitchen: reordered events wait for their line and land the same as in order (rule 3: they block nothing else)', async () => {
   const app = buildApp();
   const waiter = await Tab.enrol(app);
-  const kitchen = await Tab.enrol(app);
+  const kitchen = await Tab.kitchen(app);
   const [s, l1, s2, l9] = ids(4);
   const table = await waiter.newTable();
   const opened = waiter.open(s!, table), added = waiter.add(s!, l1!, 2, 'Less oil');
@@ -161,11 +163,13 @@ test('kitchen: reordered events wait for their line and land the same as in orde
 test('kitchen rule 2: a bump after the order is void, or of a removed line, is recorded; sending, serving or noting a void order is refused', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
   const [s, l1, l2] = ids(3);
   await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.add(s!, l2!, 1), t.fire(s!, 1, [[l1!, 1, null], [l2!, 1, null]])]);
-  assert.deepEqual(statuses(await t.push([t.remove(s!, l2!), t.step('kitchen.line_ready', s!, l2!)])), ['applied', 'applied']);
+  assert.deepEqual(statuses(await t.push([t.remove(s!, l2!)])), ['applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l2!)])), ['applied']);
   assert.deepEqual(statuses(await t.push([t.voided(s!)])), ['applied']);
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_started', s!, l1!), t.step('kitchen.line_ready', s!, l1!)])), ['applied', 'applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_started', s!, l1!), k.step('kitchen.line_ready', s!, l1!)])), ['applied', 'applied']);
   assert.deepEqual(await rows(s!, l1!), [{ status: 'void', note: null, round: 1, started: true, ready: true, served: false }]);
   assert.deepEqual(await rows(s!, l2!), [{ status: 'void', note: null, round: 1, started: false, ready: true, served: false }]);
   assert.deepEqual(statuses(await t.push([t.served(s!, l1!), t.noted(s!, l1!, 'x'), t.fire(s!, 2, [[l1!, 1, null]])])),
@@ -176,8 +180,8 @@ test('kitchen rule 2: a bump after the order is void, or of a removed line, is r
 test('kitchen rule 4: two kitchen tablets bump the same line; the first wins, the second is a duplicate', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
-  const k1 = await Tab.enrol(app);
-  const k2 = await Tab.enrol(app);
+  const k1 = await Tab.kitchen(app);
+  const k2 = await Tab.kitchen(app);
   const [s, l1] = ids(2);
   await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.fire(s!, 1, [[l1!, 1, null]])]);
   const first = k1.step('kitchen.line_ready', s!, l1!);
@@ -205,6 +209,7 @@ test('kitchen rule 6: a note changed after the fire is applied and shows as chan
 test('kitchen rule 5: a paid line is still cooked; its prep moves, its money does not; a late line on the split keeps its note', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
   const [s, l1, l2] = ids(3);
   await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1, 'No sugar'), t.fire(s!, 1, [[l1!, 1, 'No sugar']])]);
   const total = (await money(s!)).total;
@@ -213,7 +218,8 @@ test('kitchen rule 5: a paid line is still cooked; its prep moves, its money doe
   const paid = await money(s!);
   assert.equal(paid.status, 'paid');
   assert.deepEqual((await rows(s!, l2!)).map((r) => [r.status, r.note]), [['open', 'Hot']], 'the split row carries the note');
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_ready', s!, l1!), t.served(s!, l1!), t.noted(s!, l1!, 'No sugar, hot')])), ['applied', 'applied', 'applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l1!)])), ['applied']);
+  assert.deepEqual(statuses(await t.push([t.served(s!, l1!), t.noted(s!, l1!, 'No sugar, hot')])), ['applied', 'applied']);
   assert.deepEqual(await rows(s!, l1!), [{ status: 'paid', note: 'No sugar, hot', round: 1, started: false, ready: true, served: true }]);
   assert.deepEqual(await money(s!), paid, 'the paid sale\'s money and flags are as they were');
 });
@@ -221,32 +227,142 @@ test('kitchen rule 5: a paid line is still cooked; its prep moves, its money doe
 test('kitchen: who may bump, what may be bumped, and the two-minute recall', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
   const [s, l1, l2] = ids(3);
   await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.add(s!, l2!, 1), t.fire(s!, 1, [[l1!, 1, null]])]);
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_ready', s!, l1!, { by: t.waiterId }), t.step('kitchen.line_ready', s!, l1!, { by: t.cashierId })])),
-    ['rejected:not_kitchen', 'rejected:not_kitchen'], 'a waiter or cashier does not bump');
+  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_ready', s!, l1!), t.step('kitchen.line_ready', s!, l1!, { by: t.cashierId })])),
+    ['rejected:wrong_device_kind', 'rejected:wrong_device_kind'], 'a till does not bump, whoever it names');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l1!, { by: t.waiterId }), k.step('kitchen.line_ready', s!, l1!, { by: t.managerId })])),
+    ['rejected:not_kitchen', 'rejected:not_kitchen'], 'a kitchen tablet naming a waiter or a manager (neither signs in there)');
   assert.deepEqual(statuses(await t.push([t.fire(s!, 2, [[l2!, 1, null]], t.managerId)])), ['rejected:unknown_user'], 'nobody signs a manager in on a till');
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_ready', s!, l2!)])), ['rejected:not_fired']);
+  assert.deepEqual(statuses(await t.push([t.fire(s!, 2, [[l2!, 1, null]], t.kitchenId)])), ['rejected:unknown_user'], 'nor the kitchen');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l2!)])), ['rejected:not_fired']);
   const readyAt = tick();
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_ready', s!, l1!, { at: readyAt })])), ['applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l1!, { at: readyAt })])), ['applied']);
   const late = new Date(Date.parse(readyAt) + 121_000).toISOString();
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_recalled', s!, l1!, { at: late })])), ['rejected:recall_too_late']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_recalled', s!, l1!, { at: late })])), ['rejected:recall_too_late']);
   const inTime = new Date(Date.parse(readyAt) + 60_000).toISOString();
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_recalled', s!, l1!, { at: inTime })])), ['applied']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_recalled', s!, l1!, { at: inTime })])), ['applied']);
   assert.deepEqual((await rows(s!, l1!)).map((r) => r.ready), [false]);
-  assert.deepEqual(statuses(await t.push([t.step('kitchen.line_recalled', s!, l1!, { at: inTime })])), ['duplicate'], 'a recall of a line not ready');
-  const far = await Tab.enrol(app, 'a2@example.test', 'School 2 Canteen');
-  assert.deepEqual(statuses(await far.push([far.step('kitchen.line_ready', s!, l1!, { by: far.managerId })])), ['rejected:wrong_outlet']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_recalled', s!, l1!, { at: inTime })])), ['duplicate'], 'a recall of a line not ready');
+  const far = await Tab.enrol(app, 'K1', 'a2@example.test', 'School 2 Canteen');
+  assert.deepEqual(statuses(await far.push([far.step('kitchen.line_ready', s!, l1!)])), ['rejected:wrong_outlet']);
+});
+
+test('kitchen step 2: a kitchen tablet cannot sell, take payment, open a shift, fire, serve or note', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
+  const [s, l1, whole, shift] = ids(4);
+  await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.fire(s!, 1, [[l1!, 1, null]])]);
+  const total = (await money(s!)).total;
+  const sale = k.ev({ type: 'sale.created', schemaVersion: 1, saleId: whole, channel: 'counter', createdBy: k.cashierId, businessDate: DATE,
+    createdAtDevice: tick(), menuVersion: 1, lines: [{ itemId: k.teaId, name: 'Tea', unitPaise: 1000, gstRateBp: 500, qty: 1, netPaise: 1000, taxPaise: 50 }],
+    subtotalPaise: 1000, taxPaise: 50, roundOffPaise: 0, totalPaise: 1050 });
+  const opened = k.ev({ type: 'shift.opened', schemaVersion: 1, shiftId: shift, userId: k.cashierId, openingCashPaise: 0, at: tick() });
+  const r = await k.push([sale, opened, k.open(crypto.randomUUID(), await t.newTable()), k.add(s!, crypto.randomUUID(), 1), k.fire(s!, 2, [[l1!, 1, null]]),
+    k.served(s!, l1!), k.noted(s!, l1!, 'x'), k.pay(s!, [[l1!, 1]], total)]);
+  assert.deepEqual(statuses(r), Array(8).fill('rejected:wrong_device_kind'));
+  const made = await withTenant(A, async (c) => (await c.query(
+    `SELECT (SELECT count(*)::int FROM sale WHERE id = $1) AS sales, (SELECT count(*)::int FROM shift WHERE id = $2) AS shifts`, [whole, shift])).rows[0]);
+  assert.deepEqual(made, { sales: 0, shifts: 0 });
+  assert.equal((await money(s!)).status, 'open', 'the order was not paid from the kitchen');
+});
+
+test('kitchen step 2: PIN sign-in and the staff pull follow the tablet kind; the manager creates kitchen staff and counters', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
+  // The seed's PIN for every staff member (seed-test.ts DEV_PIN), so a 401 below is the kind rule, not a wrong PIN.
+  const signIn = (tab: Tab, userId: string) => app.inject({ method: 'POST', url: '/device/pin-signin', headers: { authorization: `Device ${tab.cred}` }, payload: { userId, pin: '482913' } });
+  assert.equal((await signIn(t, t.cashierId)).statusCode, 200, 'control: the cashier signs in on the till');
+  assert.equal((await signIn(t, t.kitchenId)).statusCode, 401, 'the kitchen does not sign in on a till');
+  assert.equal((await signIn(k, k.kitchenId)).statusCode, 401, 'a kitchen tablet hands out no server session');
+  assert.equal((await signIn(k, k.cashierId)).statusCode, 401, 'nor signs a cashier in');
+  const staff = async (tab: Tab) => {
+    const r = await app.inject({ method: 'GET', url: '/sync/pull?cursor=0', headers: { authorization: `Device ${tab.cred}` } });
+    // Live rows only: a tombstone (a user another suite deactivated) carries no role.
+    return new Set((r.json().changes as { type: string; deleted: boolean; data: { role?: string } }[])
+      .filter((x) => x.type === 'user' && !x.deleted).map((x) => x.data.role));
+  };
+  assert.deepEqual(await staff(t), new Set(['cashier', 'waiter']));
+  assert.deepEqual(await staff(k), new Set(['kitchen']));
+  const who = (await app.inject({ method: 'GET', url: '/device/whoami', headers: { authorization: `Device ${k.cred}` } })).json();
+  assert.equal(who.counterKind, 'kitchen');
+
+  const mgr = (await app.inject({ method: 'POST', url: '/login', headers: { host: hostFor(A) }, payload: { email: 'a1@example.test', password: 'dev-password-123' } })).json().token as string;
+  const cook = await app.inject({ method: 'POST', url: '/users', headers: bearer(mgr), payload: { name: `Cook ${crypto.randomUUID().slice(0, 6)}`, role: 'kitchen', pin: '735196', outletIds: [k.outletId] } });
+  assert.equal(cook.statusCode, 201, cook.body);
+  assert.equal(cook.json().role, 'kitchen');
+  const code = `KX${crypto.randomUUID().slice(0, 6)}`;
+  const counter = await app.inject({ method: 'POST', url: `/outlets/${k.outletId}/counters`, headers: bearer(mgr), payload: { code, kind: 'kitchen' } });
+  assert.equal(counter.statusCode, 201, counter.body);
+  assert.equal(counter.json().kind, 'kitchen');
+  assert.equal((await app.inject({ method: 'PATCH', url: `/counters/${counter.json().id}`, headers: bearer(mgr), payload: { code, kind: 'till' } })).statusCode, 400,
+    'a rename cannot change the kind');
+});
+
+test('kitchen step 2: the kitchen pull holds a visit while a fired line is not ready, paid or not, and drops it after the bump', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
+  const pull = async (tab: Tab, cursor = 0, fresh = false) => {
+    const r = await app.inject({ method: 'GET', url: `/sync/orders?cursor=${cursor}${fresh ? '&fresh=1' : ''}`, headers: { authorization: `Device ${tab.cred}` } });
+    assert.equal(r.statusCode, 200, r.body);
+    return r.json() as { cursor: number; hasMore: boolean; visits: { rootId: string; events?: { payload: { type: string } }[] | null; open?: unknown }[] };
+  };
+  /** Every page from `cursor` on, as a tablet would read them: the latest word on each visit. */
+  const pullAll = async (tab: Tab, fresh = false, cursor = 0) => {
+    const seen = new Map<string, Awaited<ReturnType<typeof pull>>['visits'][number]>();
+    for (let more = true; more;) {
+      const page = await pull(tab, cursor, fresh);
+      for (const x of page.visits) seen.set(x.rootId, x);
+      ({ cursor, hasMore: more } = page);
+    }
+    return { cursor, visits: [...seen.values()] };
+  };
+  const visit = async (rootId: string) => (await pullAll(k)).visits.find((v) => v.rootId === rootId);
+  const [s, l1, l2] = ids(3);
+  await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.add(s!, l2!, 1)]);
+  assert.equal((await visit(s!))?.events, null, 'nothing fired: not on the board');
+  assert.ok(!(await pullAll(k, true)).visits.some((v) => v.rootId === s), 'and a fresh kitchen pass skips it');
+  await t.push([t.fire(s!, 1, [[l1!, 1, null]])]);
+  const on = await visit(s!);
+  assert.ok(on?.events?.some((e) => e.payload.type === 'order.fired'), 'fired: on the board with its events');
+  assert.ok(!('open' in on!) && !('sales' in on!), 'the kitchen gets events only');
+  assert.ok((await pullAll(k, true)).visits.some((v) => v.rootId === s));
+  // Rule 5: paid in full, the visit closes, and the fired line is still cooked.
+  const total = (await money(s!)).total;
+  assert.deepEqual(statuses(await t.push([t.pay(s!, [[l1!, 1], [l2!, 1]], total)])), ['applied']);
+  assert.equal((await pullAll(t)).visits.find((v) => v.rootId === s)?.open, null, 'the till drops the paid visit');
+  assert.ok((await visit(s!))?.events?.length, 'the kitchen keeps it');
+  const before = (await pullAll(k)).cursor;
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', s!, l1!)])), ['applied']);
+  const after = (await pullAll(k, false, before)).visits.filter((x) => x.rootId === s);
+  assert.deepEqual(after.map((x) => x.events), [null], 'the bump sends the visit once more, as off the board');
+  // Rule 1: a fired line voided with its order stays on the board until the kitchen bumps it.
+  const [v, lv] = ids(2);
+  await t.push([t.open(v!, await t.newTable()), t.add(v!, lv!, 1), t.fire(v!, 1, [[lv!, 1, null]]), t.voided(v!)]);
+  assert.ok((await visit(v!))?.events?.some((e) => e.payload.type === 'order.fired'), 'void after the fire: still on the board');
+  await k.push([k.step('kitchen.line_ready', v!, lv!)]);
+  assert.equal((await visit(v!))?.events, null);
+  // Scope: a kitchen tablet of another outlet never sees this outlet's visits.
+  const [u, lu] = ids(2);
+  await t.push([t.open(u!, await t.newTable()), t.add(u!, lu!, 1), t.fire(u!, 1, [[lu!, 1, null]])]);
+  assert.ok((await visit(u!))?.events, 'on this outlet\'s board');
+  const far = await Tab.enrol(app, 'K1', 'a2@example.test', 'School 2 Canteen');
+  assert.ok(!(await pullAll(far)).visits.some((x) => x.rootId === u), 'not on another outlet\'s');
 });
 
 test('kitchen: a bump stamps the visit, so other tablets pull it', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
   const [s, l1] = ids(2);
   await t.push([t.open(s!, await t.newTable()), t.add(s!, l1!, 1), t.fire(s!, 1, [[l1!, 1, null]])]);
   const version = () => withTenant(A, async (c) => Number((await c.query('SELECT version FROM order_visit WHERE root_id = $1', [s])).rows[0].version));
   const v0 = await version();
-  await t.push([t.step('kitchen.line_ready', s!, l1!)]);
+  await k.push([k.step('kitchen.line_ready', s!, l1!)]);
   assert.ok((await version()) > v0);
 });
 

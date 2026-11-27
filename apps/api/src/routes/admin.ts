@@ -11,7 +11,7 @@ const uuid = z.string().uuid();
 const name = z.string().trim().min(1).max(100);
 const counterCode = z.string().regex(/^[A-Za-z0-9-]{1,20}$/);
 // Only the roles a manager may create. Managers are created by the platform, not by other managers.
-const staffRole = z.enum(['cashier', 'waiter']);
+const staffRole = z.enum(['cashier', 'waiter', 'kitchen']);
 const pin = z.string().max(32).superRefine((v, ctx) => {
   const problem = pinProblem(v);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -20,6 +20,8 @@ const pin = z.string().max(32).superRefine((v, ctx) => {
 const outletParams = z.object({ id: uuid });
 const idParams = z.object({ id: uuid });
 const counterBody = z.object({ code: counterCode }).strict();
+// The kind is set once, here; a rename cannot change it (scope.ts TABLET_ROLES depends on it).
+const newCounterBody = counterBody.extend({ kind: z.enum(['till', 'kitchen']).default('till') }).strict();
 const userBody = z.object({ name, role: staffRole, pin, outletIds: z.array(uuid).min(1).max(20) }).strict();
 const userPatch = z.object({ name: name.optional(), active: z.boolean().optional(), outletIds: z.array(uuid).min(1).max(20).optional() })
   .strict().refine((b) => Object.keys(b).length > 0);
@@ -38,14 +40,15 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
   // --- counters -------------------------------------------------------------
   app.post('/outlets/:id/counters', { config: cfg }, async (req, reply) => {
     const ps = outletParams.safeParse(req.params);
-    const b = counterBody.safeParse(req.body);
+    const b = newCounterBody.safeParse(req.body);
     if (!ps.success || !b.success) return bad(reply);
     const p = req.principal!;
     if (p.kind !== 'user' || !p.outletIds.includes(ps.data.id)) return notFound(reply);
     try {
       const row = await withTenant(p.tenantId, async (c) => {
-        const r = await c.query('INSERT INTO counter (tenant_id, outlet_id, code) VALUES ($1,$2,$3) RETURNING id, code', [p.tenantId, ps.data.id, b.data.code]);
-        await audit(c, { tenantId: p.tenantId, actorKind: 'user', actorId: p.userId, action: 'counter.create', entity: 'counter', entityId: r.rows[0].id, detail: { outletId: ps.data.id, code: b.data.code } });
+        const r = await c.query('INSERT INTO counter (tenant_id, outlet_id, code, kind) VALUES ($1,$2,$3,$4) RETURNING id, code, kind',
+          [p.tenantId, ps.data.id, b.data.code, b.data.kind]);
+        await audit(c, { tenantId: p.tenantId, actorKind: 'user', actorId: p.userId, action: 'counter.create', entity: 'counter', entityId: r.rows[0].id, detail: { outletId: ps.data.id, ...b.data } });
         return r.rows[0];
       });
       return reply.code(201).send(row);
@@ -74,7 +77,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // --- cashier / waiter accounts -------------------------------------------
+  // --- cashier / waiter / kitchen accounts ---------------------------------
   // A user is manageable only if EVERY outlet they work at is one of the manager's: otherwise a
   // manager at one school could change someone who also works at another school's canteen.
   app.get('/users', { config: cfg }, async (req) => {

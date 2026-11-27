@@ -101,7 +101,8 @@ async function authenticate(req: FastifyRequest): Promise<Principal | 'suspended
     // each event against it. Every other route sees a revoked device as unknown.
     const allowRevoked = req.routeOptions.config.allowRevokedDevice === true;
     const r = await c.query(
-      `SELECT credential_hash, outlet_id, counter_id, revoked_at FROM device WHERE id = $1 AND ($2 OR revoked_at IS NULL)`, [p.id, allowRevoked]);
+      `SELECT d.credential_hash, d.outlet_id, d.counter_id, k.kind AS counter_kind, d.revoked_at
+         FROM device d JOIN counter k ON k.id = d.counter_id WHERE d.id = $1 AND ($2 OR d.revoked_at IS NULL)`, [p.id, allowRevoked]);
     const row = r.rows[0];
     if (!row || !safeEqualHex(row.credential_hash, hash)) return null;
     if (await isSuspended(c, p.tenantId)) return 'suspended' as const;
@@ -113,7 +114,7 @@ async function authenticate(req: FastifyRequest): Promise<Principal | 'suspended
     await c.query(
       'UPDATE device SET last_seen_at = now(), app_version = COALESCE($2, app_version), outbox_pending = COALESCE($3, outbox_pending) WHERE id = $1',
       [p.id, appVersion, outboxPending]);
-    return { kind: 'device', tenantId: p.tenantId, deviceId: p.id, outletId: row.outlet_id, counterId: row.counter_id, revokedAt: row.revoked_at ?? null } as Principal;
+    return { kind: 'device', tenantId: p.tenantId, deviceId: p.id, outletId: row.outlet_id, counterId: row.counter_id, counterKind: row.counter_kind, revokedAt: row.revoked_at ?? null } as Principal;
   });
 }
 
@@ -121,7 +122,7 @@ export function allowed(permission: Permission, p: Principal): boolean {
   switch (permission) {
     case 'manager': return p.kind === 'user' && p.role === 'manager';
     case 'till': return p.kind === 'user' && (p.role === 'manager' || p.role === 'cashier');
-    case 'staff': return p.kind === 'user';
+    case 'staff': return p.kind === 'user' && p.role !== 'kitchen';
     case 'device': return p.kind === 'device';
     case 'platform-owner':
     case 'platform-any': return false; // console permissions are judged by allowedAdmin, never against a tenant principal

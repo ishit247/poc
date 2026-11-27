@@ -4,6 +4,7 @@ import { DEFAULT_SETTINGS, ORDER_EVENT_TYPES, type TradingSettings } from '@pos/
 import { withTenant } from '../db.js';
 import { ingest } from '../ingest.js';
 import { ordersTopic, publish, subscribe } from '../hub.js';
+import { TABLET_ROLES } from '../scope.js';
 
 const PAGE = 500;
 const query = z.object({ cursor: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0) }).strict();
@@ -72,14 +73,15 @@ const PULL_SQL = `
          jsonb_build_object('listed', listed, 'pricePaise', price_paise)
     FROM counter_item WHERE version > $1 AND counter_id = $3
   UNION ALL
-  -- Staff of THIS outlet only, cashiers and waiters only (a manager's verifier never leaves the server).
+  -- Staff of THIS outlet only, and only those who sign in on a tablet of this kind (scope.ts TABLET_ROLES: a till gets
+  -- cashiers and waiters, a kitchen tablet the kitchen staff; a manager's verifier never leaves the server).
   -- A user row changes when the person OR their membership does, hence GREATEST. Removal and
   -- deactivation are tombstones with no verifier, so a lost PIN cannot linger on a tablet.
   SELECT 'user', u.id, GREATEST(u.version, uo.version), (uo.deleted_at IS NOT NULL OR NOT u.active),
          CASE WHEN uo.deleted_at IS NOT NULL OR NOT u.active THEN '{}'::jsonb
               ELSE jsonb_build_object('name', u.name, 'role', u.role, 'pinVerifier', u.pin_verifier) END
     FROM user_outlet uo JOIN app_user u ON u.id = uo.user_id
-   WHERE uo.outlet_id = $2 AND u.role IN ('cashier', 'waiter') AND GREATEST(u.version, uo.version) > $1
+   WHERE uo.outlet_id = $2 AND u.role = ANY($5::text[]) AND GREATEST(u.version, uo.version) > $1
   UNION ALL
   -- THIS tablet's own shifts, and only those a manager closed for it: the tablet already knows about any it closed itself.
   SELECT 'shift', id, version, false,
@@ -105,6 +107,12 @@ const PULL_SQL = `
 // cursor above 0. Visits are small (tens of events), and a page holds at most ORDER_PAGE of them.
 const ORDER_PAGE = 100;
 const ordersQuery = query.extend({ fresh: z.enum(['0', '1']).optional() }).strict();
+/** Every applied order event of visit `p.root_id`, across its sales, in device order; $4 is ORDER_EVENT_TYPES. */
+const VISIT_EVENTS = `
+  COALESCE((SELECT jsonb_agg(jsonb_build_object('deviceId', e.device_id, 'seq', e.seq, 'payload', e.payload) ORDER BY e.device_id, e.seq)
+              FROM sync_event e
+             WHERE e.entity_id IN (SELECT id FROM sale WHERE order_root_id = p.root_id)
+               AND e.outcome = 'applied' AND e.type = ANY($4::text[])), '[]'::jsonb)`;
 const ORDERS_SQL = `
   WITH page AS (
     SELECT v.root_id, v.version,
@@ -124,10 +132,26 @@ const ORDERS_SQL = `
            'closed', COALESCE((SELECT jsonb_agg(jsonb_build_object('lineId', l.line_id, 'qty', l.qty, 'removed', l.removed_at IS NOT NULL))
                                  FROM sale_line l JOIN sale s ON s.id = l.sale_id
                                 WHERE s.order_root_id = p.root_id AND s.status <> 'open'), '[]'::jsonb),
-           'events', COALESCE((SELECT jsonb_agg(jsonb_build_object('deviceId', e.device_id, 'seq', e.seq, 'payload', e.payload) ORDER BY e.device_id, e.seq)
-                                 FROM sync_event e
-                                WHERE e.entity_id IN (SELECT id FROM sale WHERE order_root_id = p.root_id)
-                                  AND e.outcome = 'applied' AND e.type = ANY($4::text[])), '[]'::jsonb)) END AS open
+           'events', ${VISIT_EVENTS}) END AS open
+    FROM page p
+   ORDER BY p.version`;
+
+// The kitchen tablet's view of the same visits (docs/kitchen-display-plan.md step 2). A visit is on the kitchen's board
+// while one of its lines was fired and is neither ready nor served, whatever its sales' status: a paid order is still
+// cooked (rule 5), and a line removed or voided after the fire stays, shown as cancelled, until the kitchen bumps it
+// (rules 1 and 2). Such a visit is sent with all its events, to fold with the shared `foldOrder`; any other changed visit
+// is sent with `events` null, so the board drops it. `fresh=1` skips visits that are not on the board, as for a till.
+const ON_BOARD = `EXISTS (SELECT 1 FROM sale_line l JOIN sale s ON s.id = l.sale_id
+                   WHERE s.order_root_id = v.root_id AND l.fired_round IS NOT NULL AND l.ready_at IS NULL AND l.served_at IS NULL)`;
+const KITCHEN_ORDERS_SQL = `
+  WITH page AS (
+    SELECT v.root_id, v.version, ${ON_BOARD} AS on_board
+      FROM order_visit v
+     WHERE v.outlet_id = $1 AND v.version > $2 AND (NOT $3 OR ${ON_BOARD})
+     ORDER BY v.version
+     LIMIT ${ORDER_PAGE + 1}
+  )
+  SELECT p.root_id, p.version, CASE WHEN p.on_board THEN ${VISIT_EVENTS} END AS events
     FROM page p
    ORDER BY p.version`;
 
@@ -169,22 +193,27 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
     return { results };
   });
 
-  // Scope: an enrolled device gets the open table visits of ITS OWN outlet only (D18: any device of the outlet may
-  // change them); the outlet comes from the credential, never from the request.
+  // Scope: an enrolled device gets the table visits of ITS OWN outlet only (D18: any device of the outlet may change
+  // them); the outlet comes from the credential, never from the request. A till gets the open visits, a kitchen tablet
+  // the visits on its board (KITCHEN_ORDERS_SQL), in a shape of its own: it has no use for sales or closed lines.
   app.get('/sync/orders', { config: { scope: 'outlet', permission: 'device' } }, async (req, reply) => {
     const q = ordersQuery.safeParse(req.query);
     if (!q.success) return reply.code(400).send({ error: 'invalid request' });
     const p = req.principal!;
     if (p.kind !== 'device') return reply.code(403).send({ error: 'forbidden' });
 
-    const rows = await withTenant(p.tenantId, async (c) => (await c.query(ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1', ORDER_EVENT_TYPES])).rows);
+    const kitchen = p.counterKind === 'kitchen';
+    const rows = await withTenant(p.tenantId, async (c) =>
+      (await c.query(kitchen ? KITCHEN_ORDERS_SQL : ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1', ORDER_EVENT_TYPES])).rows);
     const hasMore = rows.length > ORDER_PAGE;
     const page = hasMore ? rows.slice(0, ORDER_PAGE) : rows;
     const last = page[page.length - 1];
     return {
       cursor: last ? Number(last.version) : q.data.cursor,
       hasMore,
-      visits: page.map((r) => ({ rootId: r.root_id, version: Number(r.version), sales: r.sales ?? [], open: r.open })),
+      visits: page.map((r) => kitchen
+        ? { rootId: r.root_id, version: Number(r.version), events: r.events }
+        : { rootId: r.root_id, version: Number(r.version), sales: r.sales ?? [], open: r.open }),
     };
   });
 
@@ -211,7 +240,8 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
     const p = req.principal!;
     if (p.kind !== 'device') return reply.code(403).send({ error: 'forbidden' });
 
-    const rows = await withTenant(p.tenantId, async (c) => (await c.query(PULL_SQL, [q.data.cursor, p.outletId, p.counterId, p.deviceId])).rows);
+    const rows = await withTenant(p.tenantId, async (c) =>
+      (await c.query(PULL_SQL, [q.data.cursor, p.outletId, p.counterId, p.deviceId, TABLET_ROLES[p.counterKind]])).rows);
     const hasMore = rows.length > PAGE;
     const page = hasMore ? rows.slice(0, PAGE) : rows;
     const last = page[page.length - 1];

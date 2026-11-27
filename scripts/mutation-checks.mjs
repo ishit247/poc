@@ -39,7 +39,7 @@ const MUTANTS = [
   M('pin-lock-ignored', AUTH, "if (state.locked) return { kind: 'locked' as const, until: state.lockedUntil };", '', staff),
   M('pin-threshold', AUTH, 'const PIN_MAX_FAILED = 5;', 'const PIN_MAX_FAILED = 50;', staff),
   M('pin-lock-per-lockstate', 'apps/api/src/lockout.ts', 'const lock = state.failed + 1 >= max;', 'const lock = state.failed + 1 >= max + 100;', API_TESTS('staff.test.ts', 'auth.test.ts')),
-  M('pin-manager-allowed', AUTH, "u.role IN ('cashier', 'waiter')", "u.role IN ('cashier', 'waiter', 'manager')", staff),
+  M('pin-manager-allowed', AUTH, '[body.data.userId, p.outletId, TABLET_ROLES.till, p.counterKind]', "[body.data.userId, p.outletId, [...TABLET_ROLES.till, 'manager'], p.counterKind]", staff),
   M('pin-outlet-scope', AUTH, 'uo.deleted_at IS NULL AND uo.outlet_id = $2', 'uo.deleted_at IS NULL AND $2::uuid IS NOT NULL', staff),
   M('pin-inactive-user', AUTH, 'WHERE u.id = $1 AND u.active AND', 'WHERE u.id = $1 AND', staff),
   M('unlock-no-scope', ADMIN, "if (!(await manageable(c, ps.data.id, p.outletIds))) return false;\n      await clearLockout(c, ps.data.id, 'pin');", "await clearLockout(c, ps.data.id, 'pin');", staff),
@@ -48,7 +48,7 @@ const MUTANTS = [
   M('app-version-unvalidated', 'apps/api/src/auth.ts', 'APP_VERSION.test(reported) ? reported : null', 'reported ? String(reported) : null', staff),
   // --- users in the pull
   M('pull-tombstone-leaks-verifier', SYNC, "CASE WHEN uo.deleted_at IS NOT NULL OR NOT u.active THEN '{}'::jsonb", "CASE WHEN false THEN '{}'::jsonb", staff),
-  M('pull-managers', SYNC, "u.role IN ('cashier', 'waiter') AND GREATEST", "u.role IN ('cashier', 'waiter', 'manager') AND GREATEST", staff),
+  M('pull-managers', SYNC, 'p.deviceId, TABLET_ROLES[p.counterKind]]', "p.deviceId, [...TABLET_ROLES[p.counterKind], 'manager']]", staff),
   M('pull-other-outlets', SYNC, 'WHERE uo.outlet_id = $2 AND u.role', 'WHERE $2::uuid IS NOT NULL AND u.role', staff),
   M('pull-membership-version-ignored', SYNC, 'GREATEST(u.version, uo.version)', 'u.version', staff, true),
   M('membership-noop-reversioned', ADMIN, 'DO UPDATE SET deleted_at = NULL WHERE user_outlet.deleted_at IS NOT NULL', 'DO UPDATE SET deleted_at = NULL', staff),
@@ -110,7 +110,7 @@ const MUTANTS = [
     ['ingest-business-date-from-sale', 'business_date = $4,', 'business_date = COALESCE(business_date, $4::date),'],
     ['ingest-no-audit-on-revoked', "if (p.revokedAt) {", 'if (false) {'],
   ].map(([id, from, to, all]) => M(id, 'apps/api/src/ingest.ts', from, to, API_TESTS('sync-push.test.ts'), all)),
-  M('push-revoked-everywhere', 'apps/api/src/auth.ts', '($2 OR revoked_at IS NULL)', 'true', API_TESTS('sync-push.test.ts')),
+  M('push-revoked-everywhere', 'apps/api/src/auth.ts', '($2 OR d.revoked_at IS NULL)', 'true', API_TESTS('sync-push.test.ts')),
   M('push-route-body-unstrict', SYNC, '}).strict()).min(1).max(MAX_BATCH),\n}).strict();', '})).min(1).max(MAX_BATCH),\n});', API_TESTS('sync-push.test.ts')),
   M('push-no-batch-cap', SYNC, '.min(1).max(MAX_BATCH)', '.min(1)', API_TESTS('sync-push.test.ts')),
   M('push-ledger-updatable', TRADING, 'REVOKE UPDATE, DELETE, TRUNCATE ON sync_event FROM pos_app;', '', API_TESTS('sync-push.test.ts')),
@@ -600,12 +600,12 @@ const MUTANTS = [
   // --- phase 12 step 7 ("12b"): the open-orders pull, server side (orders-pull.test.ts)
   M('ov-no-stamp', TRADING, 'WHEN (NEW.order_root_id IS NOT NULL) EXECUTE FUNCTION app.stamp_order_visit();', 'WHEN (false) EXECUTE FUNCTION app.stamp_order_visit();', PULL_TESTS),
   ...[
-    ['ov-any-outlet', 'WHERE v.outlet_id = $1 AND v.version > $2', 'WHERE $1::uuid IS NOT NULL AND v.version > $2'],
+    ['ov-any-outlet', 'WHERE v.outlet_id = $1 AND v.version > $2\n       AND (NOT $3 OR EXISTS', 'WHERE $1::uuid IS NOT NULL AND v.version > $2\n       AND (NOT $3 OR EXISTS'],
     ['ov-fresh-ignored', "AND (NOT $3 OR EXISTS (SELECT 1 FROM sale s WHERE s.order_root_id = v.root_id AND s.status = 'open'))", 'AND ($3 OR true)'],
     ['ov-fresh-always', "q.data.fresh === '1'", 'true'],
     ['ov-rejected-events-sent', "AND e.outcome = 'applied' AND e.type = ANY($4::text[])", "AND e.type = ANY($4::text[])"],
     ['ov-open-sale-counted-closed', "WHERE s.order_root_id = p.root_id AND s.status <> 'open'), '[]'::jsonb),", "WHERE s.order_root_id = p.root_id), '[]'::jsonb),"],
-    ['ov-page-unordered', 'ORDER BY v.version', 'ORDER BY v.root_id'],
+    ['ov-page-unordered', 'ORDER BY v.version\n     LIMIT ${ORDER_PAGE + 1}\n  )\n  SELECT p.root_id, p.version,\n', 'ORDER BY v.root_id\n     LIMIT ${ORDER_PAGE + 1}\n  )\n  SELECT p.root_id, p.version,\n'],
     ['ov-no-nudge', "if (results.some((r) => r.status === 'applied')) publish(ordersTopic(p.outletId));", ''],
   ].map(([id, from, to]) => M(id, SYNC, from, to, PULL_TESTS)),
   // --- phase 13 step 1: kitchen events, notes and prep (docs/kitchen-display-plan.md rules 1 to 6).
@@ -640,7 +640,7 @@ const MUTANTS = [
     ['kds-void-fire-allowed', "if (v.rootStatus === 'void' || dead.rowCount) throw new Reject('sale_void');", ''],
     ['kds-void-split-fire-allowed', "if (v.rootStatus === 'void' || dead.rowCount) throw", "if (v.rootStatus === 'void') throw"],
     ['kds-role-unchecked', "if (!(await worksHere(c, p.outletId, ev.by, kitchen ? KITCHEN : TILL))) throw new Reject(kitchen ? 'not_kitchen' : 'unknown_user');", ''],
-    ['kds-till-may-bump', "const KITCHEN = ['kitchen', 'manager'];", "const KITCHEN = ['kitchen', 'manager', 'cashier', 'waiter'];"],
+    ['kds-till-may-bump', 'const KITCHEN = TABLET_ROLES.kitchen;', "const KITCHEN = [...TABLET_ROLES.kitchen, 'manager', 'cashier', 'waiter'];"],
     ['kds-unfired-bumped', "if (kitchen && !line.prep.fired) throw new Reject('not_fired');", ''],
     ['kds-step-orphan-applied', 'if (ids.some((id) => !byId.has(id))) {', 'if (false) {'],
     ['kds-refire-allowed', "if (!same.rowCount) throw new Reject('already_fired');", ''],
@@ -657,6 +657,20 @@ const MUTANTS = [
   ].map(([id, from, to]) => M(id, 'apps/api/src/order-ingest.ts', from, to, API_TESTS('kitchen.test.ts'))),
   M('kds-duplicate-reported-applied', 'apps/api/src/ingest.ts', "status: duplicate ? 'duplicate' : 'applied'", "status: 'applied'", API_TESTS('kitchen.test.ts')),
   M('kds-kitchen-v2-ingested', 'apps/api/src/ingest.ts', "'order.fired': [3]", "'order.fired': [2, 3]", API_TESTS('kitchen.test.ts')),
+  // Phase 13 step 2: the kitchen tablet, its staff and its pull (kitchen.test.ts, permissions.test.ts, sync-push.test.ts).
+  ...[
+    ['kds2-kitchen-device-sells', 'apps/api/src/ingest.ts', "if ((p.counterKind === 'kitchen') !== ev.type.startsWith('kitchen.')) throw", 'if (false) throw'],
+    ['kds2-till-bumps', 'apps/api/src/ingest.ts', "if ((p.counterKind === 'kitchen') !== ev.type.startsWith('kitchen.')) throw",
+     "if (p.counterKind === 'kitchen' && !ev.type.startsWith('kitchen.')) throw"],
+    ['kds2-kitchen-pin-session', AUTH, "AND u.role = ANY($3::text[]) AND $4 = 'till'`", 'AND u.role = ANY($3::text[]) AND $4::text IS NOT NULL`'],
+    ['kds2-kitchen-pulls-till-staff', SYNC, 'p.deviceId, TABLET_ROLES[p.counterKind]]', 'p.deviceId, TABLET_ROLES.till]'],
+    ['kds2-kitchen-gets-till-pull', SYNC, 'kitchen ? KITCHEN_ORDERS_SQL : ORDERS_SQL', 'ORDERS_SQL'],
+    ['kds2-board-keeps-ready', SYNC, 'l.fired_round IS NOT NULL AND l.ready_at IS NULL AND l.served_at IS NULL)', 'l.fired_round IS NOT NULL AND l.served_at IS NULL)'],
+    ['kds2-board-drops-paid', SYNC, 'WHERE s.order_root_id = v.root_id AND l.fired_round', "WHERE s.order_root_id = v.root_id AND s.status = 'open' AND l.fired_round"],
+    ['kds2-board-other-outlet', SYNC, 'WHERE v.outlet_id = $1 AND v.version > $2 AND (NOT $3 OR ${ON_BOARD})', 'WHERE $1::uuid IS NOT NULL AND v.version > $2 AND (NOT $3 OR ${ON_BOARD})'],
+    ['kds2-board-fresh-unfiltered', SYNC, 'AND (NOT $3 OR ${ON_BOARD})', 'AND (NOT $3 OR true)'],  ].map(([id, file, from, to]) => M(id, file, from, to, API_TESTS('kitchen.test.ts'))),
+  M('kds2-staff-holds-kitchen', 'apps/api/src/auth.ts', "case 'staff': return p.kind === 'user' && p.role !== 'kitchen';", "case 'staff': return p.kind === 'user';", API_TESTS('permissions.test.ts')),
+  M('kds2-kitchen-blocks-day-close', 'apps/api/src/routes/dayclose.ts', "COALESCE(d.outbox_pending, 0) > 0 AND c.kind = 'till' AS blocking", 'COALESCE(d.outbox_pending, 0) > 0 AS blocking', API_TESTS('sync-push.test.ts')),
   // Schema: db/test/trading.test.mjs and rls.test.mjs.
   ...[
     ['kds-closed-line-any-column', "                          = to_jsonb(OLD) - ARRAY['note'", "                          = to_jsonb(NEW) - ARRAY['note'"],

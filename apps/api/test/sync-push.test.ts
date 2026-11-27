@@ -513,9 +513,15 @@ test('day close is blocked by an open shift, an open sale and unsent events; the
 
   // The tablet says it still holds three events: the server cannot see them, so the manager must be told.
   await report(t, 3);
+  // A kitchen tablet holding unsent bumps is listed but never blocks: prep moves no money (kitchen-display-plan step 2).
+  const kc = await withTenant(A, async (c) => (await c.query(
+    "INSERT INTO counter (tenant_id, outlet_id, code, kind) VALUES ($1, $2, 'K1', 'kitchen') RETURNING id", [A, t.outletId])).rows[0].id as string);
+  const kcode = (await t.app.inject({ method: 'POST', url: '/enrolment-codes', headers: bearer(t.mgr), payload: { outletId: t.outletId, counterId: kc } })).json().code;
+  const kcred = (await t.app.inject({ method: 'POST', url: '/enrol', payload: { code: kcode } })).json().credential as string;
+  await t.app.inject({ method: 'GET', url: '/sync/pull?cursor=0', headers: { authorization: `Device ${kcred}`, 'x-outbox-pending': '4' } });
   r = await dayClose(t, { date });
   assert.equal(r.statusCode, 409);
-  assert.deepEqual(r.json().blockers.devices.map((d: any) => [d.outboxPending, d.blocking]), [[3, true]]);
+  assert.deepEqual(r.json().blockers.devices.map((d: any) => [d.outboxPending, d.blocking]), [[3, true], [4, false]]);
   const preview = (await t.app.inject({ method: 'GET', url: `/outlets/${t.outletId}/day-close?date=${date}`, headers: bearer(t.mgr) })).json();
   assert.equal(preview.closed, false);
   assert.equal(preview.provisional, true, "today's figures are provisional");

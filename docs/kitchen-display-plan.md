@@ -2,7 +2,7 @@
 
 # Kitchen screen (KDS) — plan
 
-Status: **planned 2026-11-28; step 1 (events and ingest) done the same day; decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
+Status: **planned 2026-11-28; steps 1 (events and ingest) and 2 (kitchen role, device and pull) done the same day; decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
 the first pilot; built while waiting for hosting (PLAN.md Q4). Model plan: **HIGH** for the event and ingest steps (sync, schema versions, scope), **STANDARD** for the
 screens. This is the "kitchen tickets" item that PLAN.md section 3 lists as "next after tables, not v1"; it becomes phase 13.
 
@@ -144,7 +144,7 @@ Order matters: the event schema first, because it is the hardest to change later
 | # | Step | Model | Done when |
 |---|------|-------|-----------|
 | 1 | **Events and ingest.** Schema v3, new event types (including `order.line_noted`, so the schema bumps once), fold of line state and notes, ingest rules 1 to 6, N-1 path, seed, shared and API tests, fault-injection cases (duplicate, reorder, bump after void, two kitchens bump) | HIGH | **Done 2026-11-28.** After `up:fresh:test`: DB 51/51, API 283/283 (new `kitchen.test.ts` 11/11), shared 82/82 (10 new), tablet 105/105, typecheck clean; 47 new `kds-*` mutants plus 5 updated ones, 52/52 caught (`.validation/kds1-mutants.log`). Notes below |
-| 2 | **Kitchen role, device and pull.** `kitchen` role and permission, `counter.kind`, enrolling a kitchen tablet, manager creates kitchen staff, `/sync/orders` returns fired rounds, stream nudge on fire and on bump. One implicit station | HIGH | permission matrix test with the new column; a kitchen device cannot sell or open a shift, a kitchen user cannot sign in on a till (tested); cross-outlet and cross-tenant reads refused; mutants |
+| 2 | **Kitchen role, device and pull.** `kitchen` role and permission, `counter.kind`, enrolling a kitchen tablet, manager creates kitchen staff, `/sync/orders` returns fired rounds, stream nudge on fire and on bump. One implicit station | HIGH | **Done 2026-11-28.** After `up:fresh:test`: API 286/286 (kitchen.test.ts 14/14), DB 51/51, shared 82/82, tablet 105/105, typecheck clean; 11 new `kds2-*` mutants plus 6 updated ones, 17/17 caught (`.validation/kds2-mutants.log`). No kitchen permission, by decision (notes below) |
 | 3 | **Stations (optional, Q-K6).** `station` table, category and item mapping, Settings → Kitchen. Skip until a customer has more than one cooking place | HIGH (RLS, scope), STANDARD (screen) | RLS test per new table, route-scope test, Settings browser check at 1024 and 820 wide |
 | 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | tablet unit tests; browser run of both modes, including a noted line staying separate from an unnoted one |
 | 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | `scripts/browser-kitchen.mjs` at 1024x768, 820x1180 and 1920x1080, two real pages (counter and kitchen) in one run |
@@ -188,6 +188,43 @@ What was built, and decisions the next steps must know:
   pulls a visit holding a v3 kitchen event before it updates would refuse the page. Step 2 must decide that (filter by the
   tablet's version, or rely on the update prompt). Fold ordering of a recall against another tablet's ready, under clock
   skew, is the accepted risk in the risks table.
+
+### Step 2 notes (2026-11-28)
+
+What was built, and decisions the next steps must know:
+
+- **Schema (0001, fixed in place).** `app_user.role` allows `kitchen`; `counter.kind` is `till` (default) or `kitchen`. The kind
+  is set when the counter is created (`POST /outlets/:id/counters` takes `kind`) and a rename cannot change it. Both seeds
+  give every outlet a kitchen counter `K1` and a kitchen user ("<outlet> kitchen" in the test fixture, "Kitchen" in the demo).
+- **One rule: `TABLET_ROLES` in `apps/api/src/scope.ts`** (`till: cashier, waiter`; `kitchen: kitchen`). It decides whose PIN
+  verifier a tablet pulls (`/sync/pull`), and whose name an event may carry (`order-ingest.ts` `TILL` and `KITCHEN`).
+- **The device kind decides the event family** (`ingest.ts` `decide`): a kitchen tablet sends `kitchen.*` only, a till never
+  does; anything else is `rejected:wrong_device_kind`, recorded. So a kitchen tablet cannot sell, pay, open a shift, open or
+  change an order, fire, serve or note. This runs before the signer check.
+- **Departure from the plan: no `kitchen` permission and no kitchen server session.** The board works through the device
+  credential alone (pull, stream, push), and ingest judges each event's signer. `/device/pin-signin` serves tills only
+  (a kitchen tablet gets the same 401 as an unknown user), so no route needs a kitchen permission yet. `staff` now excludes the
+  `kitchen` role, in case a kitchen session is ever created. The matrix in `permissions.test.ts` has a kitchen column, all false.
+  A route that needs one (step 6 or a manager's "fix a stuck ticket") adds the permission then.
+- **The manager no longer bumps through ingest.** Step 1 let a manager sign kitchen events; nobody signs a manager in on a
+  tablet, so `KITCHEN` is now the kitchen role only. A manager fixing a stuck ticket needs its own route, later.
+- **The kitchen's `/sync/orders`** (`KITCHEN_ORDERS_SQL`): a visit is on the board while one of its lines was fired and is
+  neither ready nor served, **whatever its sales' status**: a paid visit stays (rule 5), a line removed or voided after the fire
+  stays until the kitchen bumps it (rules 1 and 2: the bump is the acknowledgement, and records the waste). Shape per visit:
+  `{ rootId, version, events }`, `events` null meaning "drop it". Same cursor, paging and `fresh=1` as the till pull. The
+  stream needed nothing: every applied push already nudges the outlet, bumps included.
+- **Old builds.** No tablet runs a build older than step 1, so the pull keeps sending v3 events to tills; an old build that
+  failed to parse one would only stop refreshing other devices' orders (`pullOrders` errors are caught; the outbox is apart).
+  Decided: rely on the update prompt, no per-version filter.
+- **Day close.** A kitchen tablet's unsent events are listed but never block the close (prep moves no money).
+- **Until step 5.** The enrolment-code picker (`EnrolCodeMaker.tsx`) hides kitchen counters: a tablet enrolled to one would
+  open the till screen and every sale would be refused. `/device/whoami` and `/me` now report the counter kind for step 5.
+- **Open for step 5.** A fired line that is never bumped or served stays on the board for good (there is no time limit in
+  the query); step 4's auto-serve on pay clears most of them, and the board should offer a way to clear the rest.
+- **Verified** after `up:fresh:test`: API 286/286 (kitchen.test.ts 14/14, three new tests; `platform-impersonation.test.ts`
+  failed once on a 30.00002-minute timing check and passed alone, pre-existing, see build-notes), DB 51/51, shared 82/82,
+  tablet 105/105, typecheck clean; 17/17 mutants caught. No browser check: the only UI change is the picker filter.
+  Cross-tenant reads rest on the device credential and RLS, as for every `/sync/*` route; the new test checks cross-outlet.
 
 Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
 they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real

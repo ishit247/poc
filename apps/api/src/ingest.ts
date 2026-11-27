@@ -25,7 +25,7 @@ import { refundsOf } from './refunds.js';
 export interface Envelope { eventId: string; seq: number; createdAt: string; payload: unknown }
 export type Status = 'applied' | 'duplicate' | 'rejected' | 'deferred';
 export interface Result { eventId: string; status: Status; reason?: string }
-export interface DevicePrincipal { tenantId: string; deviceId: string; outletId: string; counterId: string; revokedAt: Date | null }
+export interface DevicePrincipal { tenantId: string; deviceId: string; outletId: string; counterId: string; counterKind: 'till' | 'kitchen'; revokedAt: Date | null }
 
 const SKEW_MS = 5 * 60_000;
 const MODES: GstRounding[] = ['half_up', 'up', 'down'];
@@ -77,6 +77,9 @@ async function decide(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, setting
     // A revoked tablet may deliver what it did BEFORE revocation, by its own clock; nothing after.
     if (p.revokedAt && new Date(e.createdAt) > p.revokedAt) throw new Reject('after_revocation');
     const ev = parsed.data;
+    // A kitchen tablet sends the kitchen's events and nothing else (no sale, shift, payment, fire or serve); a till never
+    // sends the kitchen's (docs/kitchen-display-plan.md step 2). Recorded, so the manager can see a misconfigured tablet.
+    if ((p.counterKind === 'kitchen') !== ev.type.startsWith('kitchen.')) throw new Reject('wrong_device_kind');
     if (ev.type === 'sale.created') await applySale(c, p, e, ev, settings);
     else if (ev.type === 'payment.taken') await applyPayment(c, p, ev, settings);
     else if (ev.type === 'shift.opened') await applyShiftOpened(c, p, ev);

@@ -64,6 +64,8 @@ for (const t of Object.values(SEED)) {
     const counters = await client.query(
       "INSERT INTO counter (tenant_id, outlet_id, code) VALUES ($1, $2, 'C1'), ($1, $2, 'C2') RETURNING id", [t.id, outletId]);
     counterIds.push(counters.rows.map((r: { id: string }) => r.id));
+    // A kitchen tablet's counter (docs/kitchen-display-plan.md), for the kitchen board demo.
+    await client.query("INSERT INTO counter (tenant_id, outlet_id, code, kind) VALUES ($1, $2, 'K1', 'kitchen')", [t.id, outletId]);
     // Placeholder credential: this device cannot authenticate (no secret is known for it).
     const dev = await client.query(
       'INSERT INTO device (tenant_id, outlet_id, counter_id, credential_hash) VALUES ($1, $2, $3, $4) RETURNING id',
@@ -81,11 +83,12 @@ for (const t of Object.values(SEED)) {
       `INSERT INTO manager_invite (tenant_id, user_id, token_hash, admin_id, created_at, expires_at, used_at)
        VALUES ($1, $2, $3, '00000000-0000-0000-0000-000000000000', now() - interval '1 day', now() + interval '2 days', now() - interval '1 hour')`,
       [t.id, u.rows[0].id, sha256(newSecret())]);
-    // Cashier and waiters: PIN only, no web login (no email / password). Jaika has "waiter 1" and "waiter 2".
+    // Cashier, waiters and the kitchen: PIN only, no web login (no email / password). Jaika has "waiter 1" and "waiter 2".
     // The trading rows below stay with the cashier and the first waiter.
-    const staff: { role: 'cashier' | 'waiter'; name: string }[] = [{ role: 'cashier', name: 'Cashier' }];
+    const staff: { role: 'cashier' | 'waiter' | 'kitchen'; name: string }[] = [{ role: 'cashier', name: 'Cashier' }];
     if (t.waiters === 1) staff.push({ role: 'waiter', name: 'Waiter' });
     else for (let w = 1; w <= t.waiters; w++) staff.push({ role: 'waiter', name: `Waiter ${w}` });
+    staff.push({ role: 'kitchen', name: 'Kitchen' });
     for (const [si, p] of staff.entries()) {
       const s = await client.query(
         "INSERT INTO app_user (tenant_id, name, pin_verifier, role) VALUES ($1, $2, $3, $4) RETURNING id",

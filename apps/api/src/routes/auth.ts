@@ -6,6 +6,7 @@ import { newEnrolmentSecret, newSecret, sha256 } from '../security/crypto.js';
 import { DUMMY_HASH, MIN_PASSWORD_LENGTH, hashPassword, verifyPassword } from '../security/password.js';
 import { clearLockout, lockState, recordFailure } from '../lockout.js';
 import { parseInvite } from '../invite.js';
+import { TABLET_ROLES } from '../scope.js';
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MINUTES = 15;
@@ -97,10 +98,12 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     if (p.kind !== 'device') return reply.code(403).send({ error: 'forbidden' });
 
     const result = await withTenant(p.tenantId, async (c) => {
+      // A kitchen tablet gets no session (TABLET_ROLES): the same hash work and the same answer as an unknown user.
       const r = await c.query(
         `SELECT u.id, u.name, u.role, u.pin_verifier
            FROM app_user u JOIN user_outlet uo ON uo.user_id = u.id AND uo.deleted_at IS NULL AND uo.outlet_id = $2
-          WHERE u.id = $1 AND u.active AND u.role IN ('cashier', 'waiter')`, [body.data.userId, p.outletId]);
+          WHERE u.id = $1 AND u.active AND u.role = ANY($3::text[]) AND $4 = 'till'`,
+        [body.data.userId, p.outletId, TABLET_ROLES.till, p.counterKind]);
       const u = r.rows[0];
       const state = u ? await lockState(c, p.tenantId, u.id, 'pin') : null;
       // Always burn one hash verification, so timing does not reveal who exists at this outlet or is locked.
@@ -148,9 +151,9 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       const outlets = await c.query(
         `SELECT o.id, o.name, o.timezone, (now() AT TIME ZONE o.timezone)::date::text AS today,
                 o.address, o.fssai_no AS "fssaiNo", o.gst_enabled AS "gstEnabled", o.gstin,
-                COALESCE((SELECT json_agg(json_build_object('id', k.id, 'code', k.code) ORDER BY k.code) FROM counter k WHERE k.outlet_id = o.id), '[]') AS counters
+                COALESCE((SELECT json_agg(json_build_object('id', k.id, 'code', k.code, 'kind', k.kind) ORDER BY k.code) FROM counter k WHERE k.outlet_id = o.id), '[]') AS counters
            FROM outlet o WHERE o.id = ANY($1::uuid[]) ORDER BY o.name`, [p.outletIds]);
-      return { name: u?.name as string, role: p.role, outlets: outlets.rows as { id: string; name: string; timezone: string; today: string; address: string | null; fssaiNo: string | null; gstEnabled: boolean; gstin: string | null; counters: { id: string; code: string }[] }[] };
+      return { name: u?.name as string, role: p.role, outlets: outlets.rows as { id: string; name: string; timezone: string; today: string; address: string | null; fssaiNo: string | null; gstEnabled: boolean; gstin: string | null; counters: { id: string; code: string; kind: 'till' | 'kitchen' }[] }[] };
     });
   });
 
@@ -294,7 +297,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const p = req.principal!;
     if (p.kind !== 'device') return {};
     const row = (await withTenant(p.tenantId, (c) => c.query(
-      `SELECT c.code AS "counterCode", o.name AS "outletName", o.timezone
+      `SELECT c.code AS "counterCode", c.kind AS "counterKind", o.name AS "outletName", o.timezone
          FROM counter c JOIN outlet o ON o.id = c.outlet_id WHERE c.id = $1 AND o.id = $2`, [p.counterId, p.outletId]))).rows[0];
     return { deviceId: p.deviceId, outletId: p.outletId, counterId: p.counterId, ...row };
   });
