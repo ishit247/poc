@@ -9,8 +9,12 @@ real environment. If the seed changes, change this file in the same commit.
 pnpm run env:up            # docker compose: Postgres, migrate, API, counter; seeds if the DB is empty
 pnpm run env:down          # stops everything; data is kept
 pnpm run env:down -- --volumes   # also destroys the database
-pnpm run up:fresh          # destroy the database, migrate from 0001, reseed, bring everything up
+pnpm run up:fresh          # destroy the database, migrate from 0001, reseed the DEMO tenants below, bring everything up
+pnpm run up:fresh:test     # same, but seeds the frozen test fixture (scripts/seed-test.ts, "School 1 Canteen" ...)
 ```
+
+The tests and `scripts/browser-*.mjs` are written against the test fixture: run them after `up:fresh:test`. This file
+describes the demo seed (`scripts/seed.ts`).
 
 Everything runs from the one [docker-compose.yml](../docker-compose.yml) (`docker compose up -d --build --wait` is what
 `env:up` wraps). Open the app at <http://localhost:8080>; the API is reachable only through it, under `/api`.

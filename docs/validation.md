@@ -27,7 +27,7 @@ about a mutant, not the real code.
 |---|---|---|---|
 | `env` | Node >= 22, Docker daemon, Postgres container up | The machine can run the rest | Anything about the code |
 | `typecheck` | `tsc --noEmit` in every package | Types agree across API, tablet, shared code | Behaviour |
-| `fresh` (destructive) | `up:fresh`: drops volumes, applies 0001.. in order, seeds two tenants | The schema and seeds still build from nothing (PLAN workflow rule) | That the data is right |
+| `fresh` (destructive) | `up:fresh:test`: drops volumes, applies 0001.. in order, seeds the frozen test fixture (`scripts/seed-test.ts`; plain `up:fresh` seeds the demo tenants and the tests do not fit it) | The schema and seeds still build from nothing (PLAN workflow rule) | That the data is right |
 | `db` | `db/test/rls.test.mjs`, `trading.test.mjs`, `online.test.mjs` on real Postgres | Tenant isolation, trading invariants (receipt series, immutability, REVOKEs), online order lifecycle floor | API-level authorisation |
 | `unit-api` | `apps/api/test/*.test.ts` | Permission and scope checks, auth and lockout, orders, sync push/pull | The UI |
 | `unit-counter` | `apps/counter/test/*.test.ts` | Sale arithmetic, push queue, receipt layout | Real printing or a real tablet |

@@ -2,8 +2,10 @@
 
 # Cafeteria POS — design and delivery plan
 
-Status: **v6 (2026-11-14). Phases 1 to 8 and 12 are built; phase 9 is scaffolding; phase 11 is
-partly built. Nothing has run with a real tenant.** The design sections (1 to 20) are
+Status: **v7 (2026-11-28). Phases 1 to 8 and 12 are built; phase 9 is scaffolding; phase 11 is
+partly built. Nothing has run with a real tenant.** Since v6: refunds, discounts, manager Settings and Platforms
+tabs, diet on menu items, tablet translations, a demo seed apart from the test fixture, and a faster mutation run
+(details in 0.1 and 0.4). The design sections (1 to 20) are
 still the intended design; section 0 is the single place that says what is actually
 built and verified. If any other document and section 0 disagree, fix section 0.
 Section 16 lists what is *unverified*; section 17 what is still undecided.
@@ -36,8 +38,8 @@ day close, reports). Smaller gaps per phase are in [docs/build-notes.md](docs/bu
 | # | Phase | Built | Verified | Not verified / owed | Detail |
 |---|-------|-------|----------|---------------------|--------|
 | 1 | Foundation, tenant isolation, devices | yes | RLS and route-scope tests on real Postgres; mutants | n/a | [build-notes.md](docs/build-notes.md) |
-| 2 | Menu admin, onboarding, versioned pull | yes, incl. catalog templates and pictures, and the manager menu editor (done 2026-11-14) | `menu-apply.test.ts` 7/7 on real Postgres; 11/11 menu mutants; counter 86/86; `browser-menu.mjs` 47/47 (Edge, 1024 and 820 wide) | menu editor and WebP pictures not checked in Safari/Firefox or on a real tablet; two items cannot swap quick codes in one save | [catalog-templates.md](docs/catalog-templates.md), [manager-menu-editor-plan.md](docs/manager-menu-editor-plan.md) |
-| 3 | Offline counter sale | yes, incl. the offline lock (2026-11-15) | tablet unit tests; `browser-flow`; lock: 4/4 tests, 4/4 mutants, `browser-lock` 19/19 | storage durability and `storage.persist()` on a real tablet; the lock trusts the tablet's clock (see build-notes) | [build-notes.md](docs/build-notes.md) |
+| 2 | Menu admin, onboarding, versioned pull | yes, incl. catalog templates and pictures, the manager menu editor (done 2026-11-14), and a `diet` (veg / egg / non_veg) on catalog items and templates (2026-11-15; the seeded menu-card templates are in [menu-template-seed-plan.md](docs/menu-template-seed-plan.md): 185 and 310 items; its tests are in `platform-catalog.test.ts`, no browser check of the diet field recorded) | `menu-apply.test.ts` 7/7 on real Postgres; 11/11 menu mutants; counter 86/86; `browser-menu.mjs` 47/47 (Edge, 1024 and 820 wide) | menu editor and WebP pictures not checked in Safari/Firefox or on a real tablet; two items cannot swap quick codes in one save | [catalog-templates.md](docs/catalog-templates.md), [manager-menu-editor-plan.md](docs/manager-menu-editor-plan.md) |
+| 3 | Offline counter sale | yes, incl. the offline lock (2026-11-15) and tablet text moved into a translation table, `apps/counter/src/i18n.ts` (2026-11-16; unit tests for fallback and substitution; which languages are shipped is not recorded here, receipts stay English, Q6) | tablet unit tests; `browser-flow`; lock: 4/4 tests, 4/4 mutants, `browser-lock` 19/19 | storage durability and `storage.persist()` on a real tablet; the lock trusts the tablet's clock (see build-notes) | [build-notes.md](docs/build-notes.md) |
 | 4 | Sync engine | yes; N-1 exercised by v1 + v2 events (phase 12) | ingest and push tests, mutants; `browser-flow` | nothing beyond phase 3's hardware gap | [build-notes.md](docs/build-notes.md) |
 | 5 | Printing | browser print, 58 mm layout, reprint trail | layout tests, mutants; reprint in `browser-flow` | **nothing printed on the real ATPOS H58BT**; no WebUSB, Bluetooth, ESC/POS or drawer kick | [build-notes.md](docs/build-notes.md) |
 | 6 | Shifts, day close | yes, incl. manager force-close and the day-close void screen | API tests, mutants; `browser-flow` | days closed out of date order may mis-list late adjustments | [build-notes.md](docs/build-notes.md) |
@@ -46,9 +48,15 @@ day close, reports). Smaller gaps per phase are in [docs/build-notes.md](docs/bu
 | 9 | Aggregator adapters | **scaffold** (placeholder contract); manager Platforms tab (integration setup, item mapping) and the counter's unmapped-line note done 2026-11-15 | webhook tests; secrets sealed (phase 11 step 6); `integrations.test.ts` 3/3, 7/7 mutants, `browser-platforms.mjs` 29/29 (Edge, 1024 and 820 wide) | everything against real Zomato/Swiggy; no menu or stock push; Platforms tab not in Safari/Firefox or on a real tablet | [build-notes.md](docs/build-notes.md) |
 | 10 | Dynamic UPI | no (optional) | | | |
 | 11 | Platform admin, billing, hardening | steps 1 to 5; step 6 partly (sealed secrets, backup and restore drill, runbook, device revoke and rename screen) | 19 plus 10 plus 11 mutants; browser 13/13 for onboarding; step 6: 7/7 mutants, restore drill passed, `browser-tablets.mjs` 22/22 | off-site backups and PITR (Q4); console has no impersonation, usage or audit screens; billing deferred (Q8) | [phase11-platform-admin.md](docs/phase11-platform-admin.md), [runbook.md](docs/runbook.md) |
-| 12 | Tables, running orders, quick codes (D13 to D18) | **all steps done** (1 to 8, 2b, 7b, 7c, 7d) | at 7d: API 244/244, tablet 59/59, shared 55/55, DB 46/46, 22/22 mutants; `browser-tables` 56/56, `browser-sell` 27/27, `browser-flow` 46/46 (evidence per step in the phase file) | a refusal arriving after a manager force-closed its drawer is only flagged at day close ("count it separately"); open design questions at the end of the phase file | [phase12-plan.md](docs/phase12-plan.md), [prototype](docs/prototypes/sell-prototype.html) |
+| 12 | Tables, running orders, quick codes (D13 to D18) | **all steps done** (1 to 8, 2b, 7b, 7c, 7d) | at 7d: API 244/244, tablet 59/59, shared 55/55, DB 46/46, 22/22 mutants; `browser-tables` 56/56, `browser-sell` 27/27, `browser-flow` 46/46 (evidence per step in the phase file) | a refusal arriving after a manager force-closed its drawer is only flagged at day close ("count it separately"); open design questions at the end of the phase file | [phase12-plan.md](docs/phase12-plan.md) |
+| 13 | Kitchen screen (KDS): stations, fire to kitchen, prep state, paper ticket when offline | **planned 2026-11-28, nothing built**; not for the first pilot, built while waiting for hosting; online only, a `kitchen` staff role with a PIN on a tablet (Q-K1 to Q-K7 decided: one screen showing everything, short line notes with a quick-pick list; Q-K8 defaults to no course timing) | | | [kitchen-display-plan.md](docs/kitchen-display-plan.md) |
 
 ### 0.2 Latest full verification pass (2026-11-10)
+
+**Stale.** Every commit from 2026-11-15 on (refunds, discounts, Settings, Platforms, diet, i18n, the seed split) was
+verified by its own step's tests and browser scripts, but no full `validate.mjs` pass has been run since this one. The test
+counts below are from 2026-11-10; later counts are in 0.1. Run `node scripts/validate.mjs standard --yes` before relying
+on them. Also: this pass used the old seed; `fresh` now loads the test fixture (0.4).
 
 Run on this machine from a cold start (Docker Desktop stopped):
 `node scripts/validate.mjs env typecheck fresh db unit-api unit-counter build --yes`, log in
@@ -68,46 +76,39 @@ Run on this machine from a cold start (Docker Desktop stopped):
 | Browser scripts, each on its own `fresh` seed, Edge, through the nginx headers above | `browser-flow` 46/46, `browser-sell` 30/30, `browser-tables` 56/56. First run failed in all three because the scripts were stale after the UI commits that followed 7d, not because of an app error ("no page errors" passed in each). Fixed in the scripts: the sync status is read from the dot's aria-label; the veg filter is reached through the Type section; Manager tools opens from the ⋮ menu; the pending count is "0" or "0 · time"; staff are picked by the seeded name, since API tests add cashiers with other PINs (so run `fresh` before each script) |
 | **Not run in this pass** | mutation checks, printing on hardware, `EXPLAIN` on large data |
 
-Fixed in this pass (the 2026-11-06 findings):
-- `scripts/validate.mjs` counted only TAP lines, so node:test's spec output showed "0 ok"; it now reads spec lines and
-  the `ℹ pass`/`ℹ fail` summary.
-- `env` failed on a cold machine; it now starts Postgres and Garage (no data change) and runs `garage-init`.
-- CSP moved from a `<meta>` (where browsers ignore `frame-ancestors`) to `deploy/nginx.conf` headers, with `nosniff`
-  and `Referrer-Policy`. The Vite dev servers no longer send a CSP; only the Docker stack does.
-- The 404 was a missing icon: `icon.svg` added to counter and admin, linked as the favicon and in the manifest.
-- `apps/api/test/permissions.test.ts` ("only managers can use web login") failed since the seed got a second School 1
-  cashier (d258bd5): it set one email on every `School 1%` user of a role and hit the unique email index. It now
-  targets one user by exact name. Login itself was not at fault.
+(The findings of the 2026-11-06 pass were fixed in that pass; see git history.)
 
 ### 0.3 Next steps, in order
 
-1. Resolve Q4 (hosting) and Q7 (hardware); print on the real H58BT and check `storage.persist()` on a real tablet.
-2. Finish phase 11 step 6: (the full mutation run is done, 2026-11-15; rerun it before a phase is called done, in the
+1. Run a full `validate.mjs` pass (0.2 is stale) and one full mutation run on the new fast runner; both in the background.
+2. Resolve Q4 (hosting) and Q7 (hardware); print on the real H58BT and check `storage.persist()` on a real tablet.
+3. Finish phase 11 step 6: (the full mutation run was done 2026-11-15 on the old runner; rerun it before a phase is called done, in the
    background, to a log, never two runs at once), off-site backups and PITR (Q4); see [docs/phase11-platform-admin.md](docs/phase11-platform-admin.md). Then decide the cut-over to
    additive-only migrations (section 18) before the first real tenant.
-3. Phase 9 against real partner APIs once access is known (Q1): replace the placeholder payload and signature, the
+4. Phase 9 against real partner APIs once access is known (Q1): replace the placeholder payload and signature, the
    senders, and add menu/stock push.
 
-Done and struck from this list (detail in the phase files): refunds, all three steps (2026-11-15,
-[docs/refunds-plan.md](docs/refunds-plan.md): step 3 is the cashier's Refund on Recent receipts, the refund slip and day close's cash-refunded
-line, refund reasons kept by the manager in Settings; `browser-refund` 47/47 in Edge at 1024x768 and 820x1180 on a fresh seed; its 8 new or changed mutants caught; a manager path for
-other cashiers' or closed shifts' sales is still a later decision), the phase 9 UI (2026-11-15: manager Platforms tab for
-integration setup and item mapping, unmapped lines on the counter's order card; `integrations.test.ts` 3/3, 7/7 mutants,
-`browser-platforms.mjs` 29/29 in Edge at 1024 and 820 wide), the manager Settings tab (2026-11-15: selling rules, logo,
-outlet address/FSSAI/GST; API tests 12/12 in `tenancy-host`, 3/3 logo mutants caught, `browser-settings` 25/25 in Edge at
-1024 and 820 wide), the 23 INVALID mutants (2026-11-15: the runner matches
-against LF text so CRLF checkouts work, `--check` validates every pattern without running tests, 483/483 match; the
-11 that needed new text or a CRLF-free pattern were each run and caught). Full mutation run 2026-11-15, log
-`.validation/mutation-full-2026-11-15.log`: 467/483 caught on the first pass, none survived. The other 16 were
-BROKEN (fresh start failed): 8 passed on a rerun; 6 tablet mutants and `dayclose-not-frozen` did not build (fixed: tablet
-groups run with `noDb`, the quoting in the SQL mutant) and `plat-health-route-open` is refused by the app's own startup
-check (`'boot'` kind, run in-process). Now 483/483 caught. A BROKEN mutant now writes `.validation/broken-<id>.log`.
-Phase 12 design and build (2026-11-07), the whole-flow
-browser run (2026-11-06), browser scripts brought up to the current UI (2026-11-10), the manager menu editor (2026-11-14), the two failing `7d` refused-receipt tests (2026-11-14: commit 6bf9eb7
-had picked up mutant `rf-late-any-closed` left applied in `apps/api/src/refused.ts`; restored, 26/26 pass, the three
-`rf-late-*` mutants caught).
+Already done, so not listed above: refunds, discounts, the manager Settings and Platforms tabs, phase 12, the manager menu
+editor, and a full mutation run (2026-11-15, 483/483 caught, old runner). Evidence is in the phase rows of 0.1 and the
+phase files.
 
-## 0.4 Orientation for a new session
+### 0.4 Changes since v6 that are not phase rows
+
+- **Two seeds (2026-11-21).** `scripts/seed-test.ts` is the frozen fixture the API, DB and browser tests are written
+  against ("School 1 Canteen" ...); `pnpm run up:fresh:test` loads it and `validate.mjs fresh` uses it. `scripts/seed.ts`
+  (`pnpm run up:fresh`) is now the **demo** seed: Taste Pure Veg and Jaika Restaurant, each with the menu-card templates,
+  pictures and a generated logo ([docs/test-accounts.md](docs/test-accounts.md)). **Run the tests and `scripts/browser-*.mjs`
+  after `up:fresh:test`, not `up:fresh`**; a demo-seed rename once turned about 28 suites red.
+- **Faster mutation run (2026-11-21, [docs/mutation-speedup-plan.md](docs/mutation-speedup-plan.md)).** Code mutants reset the
+  database from a `pos_template` clone (0.1 to 0.4 s) and schema mutants migrate and seed on the host (about 5 s), instead of
+  rebuilding the stack: a full run is about 45 minutes, was 4 to 5 hours. A baseline run on unmutated code must be green
+  first (`BASELINE RED` stops the run), a hung test is killed after 300 s, and each result line carries its timings. The
+  full run has **not** been repeated on the new runner since 2026-11-15's 483/483, so the count of 483 is from the old
+  runner (the plan mentions about 530 mutants now).
+- **Demo video script (2026-11-16).** `scripts/demo-video.mjs` records the Taste Pure Veg setup and some sales; a demo
+  tool, not a test.
+
+### 0.5 Orientation for a new session
 
 - **What this is.** A hosted, multi-tenant, offline-capable POS for school cafeterias, sold and operated by a
   **caterer** who serves several schools. This folder is the whole project; nothing outside it is assumed.
@@ -152,7 +153,7 @@ A point-of-sale service for school cafeterias, run by a caterer that serves seve
 - **Offline-first counters:** a counter is a browser app (installable PWA) holding its own local database. It sells, takes cash/UPI and prints with **no internet at all**, then syncs when connectivity returns.
 - **Several counters per cafeteria**, each with its own shift and drawer.
 - **Zomato / Swiggy orders** (resident students) arrive at the cloud and are pushed to counters; a manual-entry mode works without partner access.
-- Receipts on an **80 mm ESC/POS thermal printer** per counter.
+- Receipts on a **thermal printer** per counter (built: browser print, 58 mm layout; ESC/POS is not built, section 13).
 
 ## 2. Decisions so far
 
@@ -177,9 +178,6 @@ A point-of-sale service for school cafeterias, run by a caterer that serves seve
 | D16 | **Quick codes (2026-11-06).** Each category has a text code (`01`) and each item a text code unique within its category (`02`); the typed code is the two joined (`0102`). Digits-only search matches the code prefix, Enter adds an exact match, tiles show the code. Text not number (leading zeros); **width fixed at 2 + 2 in v1** (a per-tenant setting is a later decision; at most 99 categories per tenant and 99 items per category); moving an item changes its code, so the manager screen warns first; codes are assigned automatically when omitted. Part of phase 12 (column on `category` and `item`, fixed in the original migration while no real tenant exists) | you |
 | D17 | **Menu browsing: tags and a diet field, no category hierarchy (2026-11-06).** Categories stay flat (up to 99 items each, so codes and billing speed are unchanged). `item.diet` is `veg`, `egg`, `non_veg` or unset (exclusive; shown as a green or red dot). Everything else (Chinese, South Indian, Jain, Spicy) is a free per-tenant tag, many per item. The counter shows one optional filter row (All, Veg, Non-veg, tags); nothing is selected by default; tags never affect price, GST, codes or the cart. Nested categories were considered and set aside; they can be added later on top. Phase 12 step 2b | you |
 | D18 | **Open-order rules (2026-11-06).** A line that arrives after its order was paid is split off into a new open order on the same table, flagged `late_lines`, so a paid sale is never edited. Any signed-in staff at the outlet, on any of its devices, may add to, change or remove lines of an open order (this is what makes waiter handoff and a second counter work); a waiter's "own orders only" rule for *paying and voiding* is unchanged | you |
-
-Superseded from v2: the central LAN server (old D6) and the LAN-printer-from-server
-design. Hosting makes both impossible, and section 13 replaces them.
 
 ## 3. Scope
 
@@ -242,8 +240,7 @@ separate waiter handheld is *optional* and not built (it would be a new device
 kind bound to an outlet, not a counter). Web login is for managers only. In code
 the permissions are `staff` (waiter, cashier, manager), `till` (cashier, manager)
 and `manager`; the matrix is tested in `apps/api/test/permissions.test.ts`. The
-scope rule "a waiter touches only their own open orders" is added with the order
-tables in phase 3.
+scope rule "a waiter touches only their own open orders" applies to paying and voiding (D18).
 
 Every route that takes an id checks both *permission* (what) and *scope* (whose
 record: same tenant, same outlet, and for a cashier the shift they own). Each
@@ -277,7 +274,7 @@ has no declaration.
 | Realtime | SSE for online orders and menu-change nudges; polling as fallback | |
 | Money | integer paise everywhere | no floats |
 | Time | UTC `timestamptz`; business day computed in the outlet's timezone | |
-| Tests | Vitest; server tests against real Postgres; client sync tests with fault injection | |
+| Tests | `node:test` (tablet and shared run it too); server tests against real Postgres; client sync tests with fault injection | |
 | Hosting | **your own server** (D11; provider/region open, Q4) — a single small VM + managed or self-run Postgres is enough at this scale | |
 
 **Why a custom sync, not a replication product (D8).** Almost all writes are
@@ -329,7 +326,7 @@ a per-device sequence number, a schema version, the device's local timestamp, an
 a payload:
 
 - `sale.created` (with lines, snapshotted names and prices)
-- **Planned (phase 12):** `order.line_added`, `order.line_changed` (quantity), `order.line_removed`, `order.moved` (to another table), each carrying the sale id and a line id. The open order is the fold of its line events; two devices' adds merge by union, a remove or quantity change applies to the line id it names, and a payment closes the order at the lines it has seen (later-arriving lines become a flagged adjustment, like a late sale in 7.6). Needs schema version 2 and the N-1 path of 7.8 for the first time.
+- **Built (phase 12):** `order.line_added`, `order.line_changed` (quantity), `order.line_removed`, `order.moved` (to another table), each carrying the sale id and a line id. The open order is the fold of its line events; two devices' adds merge by union, a remove or quantity change applies to the line id it names, and a payment closes the order at the lines it has seen (later-arriving lines become a flagged adjustment, like a late sale in 7.6). Needs schema version 2 and the N-1 path of 7.8 for the first time.
 - `payment.taken`
 - `sale.voided`
 - `shift.opened`, `shift.closed` (with the counted cash)
@@ -400,9 +397,9 @@ below has `tenant_id` with RLS unless noted.
 
 **Outlet-specific menus and pricing (decided):** resolution order, most specific first: counter override > outlet override > catalogue. `outlet.menu_mode` (`all` / `listed`), `outlet_item(outlet_id, item_id, available, listed nullable)` (`listed` is NULL = "no opinion" so a stock toggle never lists an item), and `outlet_price(outlet_id, item_id, channel, price_paise)` so each outlet can price counter and aggregator channels differently. A counter can only narrow what its outlet shows. `outlet.gst_enabled` gates GST (see Q3). One resolver, `resolveMenu()` in `packages/shared/src/menu.ts`, serves the tablet and the server.
 
-**Counter-specific menus (decided):** `counter.menu_mode` (`all` = whole catalogue minus hidden items; `listed` = only listed items) and `counter_item(counter_id, item_id, listed, price_paise nullable)`. `price_paise` overrides the *counter-channel* price at that counter only; the GST rate is always the item's. Also `outlet_item(outlet_id, item_id, available)` for the stock toggle. A device pulls only its own counter's rules. The resolution rules live once, in `packages/shared/src/menu.ts` (`resolveCounterMenu`), used by both the tablet and the server. Prices are **tax-exclusive**: `exclusiveLine()` in `packages/shared/src/money.ts`.
+**Counter-specific menus (decided):** `counter.menu_mode` (`all` = whole catalogue minus hidden items; `listed` = only listed items) and `counter_item(counter_id, item_id, listed, price_paise nullable)`. `price_paise` overrides the *counter-channel* price at that counter only; the GST rate is always the item's. A device pulls only its own counter's rules. The resolution rules live once, in `packages/shared/src/menu.ts` (`resolveCounterMenu`), used by both the tablet and the server. Prices are **tax-exclusive**: `exclusiveLine()` in `packages/shared/src/money.ts`.
 
-**Tables (planned, phase 12):** `outlet.table_mode` (`default` | `map`), `dining_table(outlet_id, code, label, sort, active, is_default)` with one default per outlet; `sale.table_id` nullable; occupancy is derived (a table is busy when it has an open sale), never stored. Two open sales on one table are allowed (offline duplicate) but flagged.
+**Tables (built, phase 12):** `outlet.table_mode` (`default` | `map`), `dining_table(outlet_id, code, label, sort, active, is_default)` with one default per outlet; `sale.table_id` nullable; occupancy is derived (a table is busy when it has an open sale), never stored. Two open sales on one table are allowed (offline duplicate) but flagged.
 
 **Trading:**
 - `business_day(outlet_id, date, closed_at, closed_by)`
@@ -601,7 +598,7 @@ mismatches, sync health. CSV export. Today's figures are labelled provisional.
 17. *Resolved (2026-11-15):* **discounts** are one bill discount (% or ₹) given at Pay on a counter sale, before GST,
     spread over the lines; the cashier gives it alone up to a manager-set cap (default 0 = off), with a reason from a
     manager-kept list or typed; works offline, and the server flags a discount over the cap. No per-item discount or
-    manager override in v1. Planned in three steps: [docs/discounts-plan.md](docs/discounts-plan.md).
+    manager override in v1. Built 2026-11-15 (all steps): [docs/discounts-plan.md](docs/discounts-plan.md).
 
 ## 18. Operations
 
@@ -623,8 +620,7 @@ mismatches, sync health. CSV export. Today's figures are labelled provisional.
 
 ## 19. Delivery phases
 
-Rough single-developer estimates, not commitments. Roughly double the v2 plan:
-offline sync and multi-tenancy are most of the new work.
+Rough single-developer estimates made at the start, not commitments; status is in section 0.1.
 
 | # | Phase | Outcome | Effort |
 |---|---|---|---|
@@ -641,10 +637,8 @@ offline sync and multi-tenancy are most of the new work.
 | 11 | Platform admin, billing, hardening | super-admin console, usage, backups/restore drill, rate limits, runbook | 6–9 d |
 | 12 | **Tables and running orders** (D13 to D15) | `dining_table`, default table and table map, park/move, line events (schema v2, N-1), Sell screen redesign for counter and table modes, held badge, fault-injection tests for the new events | 8–12 d |
 
-Phase 12 is numbered last but is **scheduled before the first pilot and before phase 11 step 6**, because it changes the event schema and the Sell screen that every later check depends on.
-
-You have a usable offline till after phase 6, a full operation after 8, and live
-aggregators only after 9. Phases 1 and 4 are where the product succeeds or fails.
+Phase 12 is numbered last but was built before phase 11 step 6, because it changed the event schema and the Sell screen.
+Phases 1 and 4 are where the product succeeds or fails.
 
 ### Verification per phase
 - **Tenant isolation, scope and permission gates:** tests against a real Postgres and the running server, using two tenants and each role; every gate gets a mutation check (remove the check, confirm the test fails).

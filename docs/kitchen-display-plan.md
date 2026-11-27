@@ -1,0 +1,190 @@
+<meta charset="utf-8">
+
+# Kitchen screen (KDS) — plan
+
+Status: **planned 2026-11-28, nothing built; decisions Q-K1 to Q-K5 taken the same day** (end of this file). Not needed for
+the first pilot; built while waiting for hosting (PLAN.md Q4). Model plan: **HIGH** for the event and ingest steps (sync, schema versions, scope), **STANDARD** for the
+screens. This is the "kitchen tickets" item that PLAN.md section 3 lists as "next after tables, not v1"; it becomes phase 13.
+
+## Goal
+
+The people cooking see what to make, in the order it was ordered, grouped by station, and say when it is done. The cashier or
+waiter sees that it is done. Nobody reads a paper slip or shouts across the counter. A cafe with one till and a restaurant
+with a grill, a tandoor and a bar should both work, the first with no setup.
+
+Not the goal: stock counts, recipes, or supplier orders (out of v1 in PLAN.md section 3).
+
+## What exists that this builds on
+
+| Piece | Where | Use |
+|---|---|---|
+| Open orders are folds of line events (`order.line_added`, `line_changed`, `line_removed`), each line has a client `lineId` | `packages/shared/src/events.ts`, D15 | Prep state is more events on the same `lineId`s; two devices cannot overwrite each other |
+| Any signed-in staff of the outlet may touch an open order from any device (D18) | `apps/api/src/order-ingest.ts` | A kitchen device is just another device of the outlet |
+| `GET /sync/orders` plus the payload-free `/sync/orders/stream` | `apps/api/src/routes/sync.ts`, `hub.ts` | The kitchen pulls the open orders; the stream nudges it. No new transport |
+| Online orders already have `received → accepted → preparing → ready → handed_over` and a guard trigger | `db/migrations/0005_online.sql` | Zomato/Swiggy tickets use these states; the kitchen's "ready" drives them |
+| Categories are flat with a text code, items carry `diet` (D16, D17) | menu tables | A station is assigned per category, overridable per item |
+| Receipt printing by browser print, 58 mm | `apps/counter/src/receipt.ts` | The offline fallback ticket (below) |
+| i18n table, English and Hindi | `apps/counter/src/i18n.ts` | Kitchen staff often prefer Hindi; every new string goes through `t()` |
+
+## The hard problem: offline
+
+PLAN.md 7.9 says counters do not see each other while the internet is down, and the server is in the cloud. A kitchen
+screen fed through the cloud therefore **goes blank when the internet drops, while the counter keeps selling.** Pretending
+otherwise would be the worst outcome: food ordered and paid for that the kitchen never hears about.
+
+**Decided (Q-K3): the screen is online-only, and it says so loudly** (a full-width "NOT CONNECTED — new orders will not
+appear" bar, red, plus a sound). The counter's *paper kitchen ticket when its own sync is down* is kept as an optional last
+step (7), because the browser print already works offline and it is the only protection against food nobody hears about.
+A LAN peer link between tablets is the real fix, and stays out of scope as in 7.9.
+
+## Design
+
+### Concepts
+
+- **Station.** A named place that cooks something: Grill, Tandoor, Beverages. A tenant defines them per outlet. An outlet with
+  none has one implicit station, "Kitchen", and shows everything. Each category maps to one station; an item may override.
+  Mapping rides the versioned pull, so it is data, not code.
+- **Fire (send to kitchen).** The act of telling the kitchen. Each time the cashier presses *Send*, the lines added since the
+  last send form a new **round** of the same order. Counter service sends automatically at payment (setting
+  `kitchen_send = on_pay | manual`; default `on_pay` for the default-table configuration, `manual` for table maps). A ticket
+  on the screen is one round of one order for one station.
+- **Line state:** `new → started → ready → served`, plus `cancelled`. Kitchen moves lines forward; "bump" marks every line of a
+  ticket ready. `served` is set from the counter or waiter, or automatically when the order is paid and handed over.
+- **Ticket age** is measured from the fire time; colour changes at two manager-set thresholds (default 5 and 10 minutes).
+
+### Events (new, schema version 3 for order events, N-1 path per 7.8)
+
+All carry `saleId`, `lineId` (or `lineIds`), `by`, `at`; all are idempotent on the event UUID like the rest.
+
+| Event | From | Meaning |
+|---|---|---|
+| `order.fired` | counter or waiter | These lines were sent, as round `n` (round assigned by the pusher; ingest rejects a repeat of the same lineId) |
+| `kitchen.line_started` | kitchen | Cooking has begun (optional, for stations that want it) |
+| `kitchen.line_ready` | kitchen | Done and waiting to be picked up |
+| `kitchen.line_recalled` | kitchen or counter | Undo of `ready` within 2 minutes (a wrong bump is the commonest mistake) |
+| `order.line_served` | counter or waiter | Handed to the customer |
+| `order.line_noted` | counter or waiter | Sets a line's note ("no onion"), absolute like `line_changed`; an empty note clears it. `order.line_added` also gains an optional `note` so the usual case is one event |
+
+Rules (each becomes a test, as in phase 12):
+1. A line removed or reduced after it was fired is shown on the kitchen screen as **CANCELLED** or **CHANGED -1** and stays
+   until acknowledged. A silent disappearing ticket is the failure to design against.
+2. A kitchen event for a line that is `removed`, or whose order is `void`, is accepted and recorded, not rejected: the food
+   exists, the report should show waste. It does not change money. Prep state never touches payment, totals or receipt numbers.
+3. Prep events never reorder or block `order.*` events from the same device; they use the device sequence like any event.
+4. Two kitchen devices bumping the same line: first wins, the second is a `duplicate` (success), not an error.
+5. A paid order's lines still show on the kitchen until `ready`; paying does not hide food that is not cooked.
+6. **Notes.** Free text, at most 80 characters, plain text only (rendered as text, never as markup), no effect on price, GST,
+   quick codes or totals. A note set or changed after the line was fired is shown as **NOTE CHANGED** and flashes like rule 1.
+   The add-merge rule (an added item with a live line merges by `line_changed`, phase 12) must not merge a noted line with an
+   unnoted one, or two lines with different notes: they stay separate lines. Notes are not printed on the customer receipt
+   by default; they appear on the kitchen board, the counter's order card and the paper ticket.
+
+Online (Zomato/Swiggy) orders enter as already fired, to the station mapped from their items, with the accept-by countdown
+on the ticket. Bumping the last line `ready` calls the existing online status route; no new provider code.
+
+### Data
+
+Fixed in the original migrations while there is no real tenant (CLAUDE.md), seeds updated in the same change:
+
+- `station(outlet_id, name, sort, active)`, versioned and pulled. `category.station_id` and `item.station_id` nullable.
+- `sale_line.note text CHECK (note IS NULL OR length(note) BETWEEN 1 AND 80)`, and a manager-kept quick-pick list
+  `tenant_setting.line_notes` (up to 20, like `refund_reasons`: "No onion", "Extra spicy", "Less oil"), so the cashier taps
+  instead of typing; free text stays allowed.
+- `outlet.kitchen_send` (`on_pay` | `manual`), `outlet.kitchen_warn_min`, `outlet.kitchen_late_min`.
+- `order_fire(sale_id, round, fired_at, fired_by, device_id)` and `sale_line.fired_round`, `ready_at`, `served_at`, `started_at`
+  (set only by ingest; the fold of the events stays the source of truth and the columns are for queries and reports).
+- **Role.** A new staff role `kitchen` (`user.role` CHECK, in its original migration), created by the manager like a waiter,
+  with a 6 to 8 digit PIN (Q-K4, Q-K5). New permission `kitchen` (kitchen and manager); the matrix in
+  `apps/api/test/permissions.test.ts` gains a column.
+- **Device.** The tablet is a normal enrolled device. Add `counter.kind` (`till` | `kitchen`) and enrol it to a counter row of
+  kind `kitchen`, so `device.counter_id` stays NOT NULL and the tablet never gets a receipt series or a shift. A kitchen-role
+  user can sign in only on a `kitchen` device, and a till device refuses the role's PIN screen entry (tested).
+- Every new table: `tenant_id`, `enable_tenant_rls`, `REVOKE DELETE, TRUNCATE`, and a cross-tenant test, as in invariant 1.
+- Every new route declares its scope rule; the route-enumeration test must pass.
+
+### Who can do what
+
+| Action | Waiter | Cashier | Manager | Kitchen |
+|---|---|---|---|---|
+| Fire an order | yes | yes | yes | no |
+| Start, ready, recall | no | no | yes (to fix a stuck ticket) | yes |
+| Mark served | yes | yes | yes | no |
+| See orders, take payment | per existing matrix | | | no payment, no prices shown |
+| Edit stations, thresholds | no | no | yes | no |
+
+Sign-in: **a PIN, like a waiter** (Q-K4, Q-K5), on the kitchen tablet, so events record who bumped. PINs stay on the tablet
+for a shift (long idle timeout, set by the manager) because nobody wants to retype one with greasy hands. A permission
+answers *what*; scope still checks the outlet. The kitchen board shows no prices.
+
+### Screens
+
+1. **Kitchen board** (new app view served from the counter bundle, route `/kitchen`, landscape, usable from a 10" tablet to a
+   1080p TV, large type, high contrast, no scrolling for ten tickets):
+   - one column per ticket, oldest first, a station filter at the top (a station screen shows only its station; the expediter
+     "All" screen shows everything with the station as a tag);
+   - ticket header: table or token number, round, channel badge (counter, Zomato, Swiggy), age timer, colour by age;
+   - lines with quantity, name, diet dot, and the **note**, set in bold under the name (rule 6); tap a line to start, tap again to ready; big *Bump* for
+     the ticket; a *Recall* strip for the last 5 bumped;
+   - changed or cancelled lines flash until acknowledged;
+   - the connection bar and a sound on a new ticket (user preference, off in a silent kitchen).
+2. **Counter side:** a *Send* button on Sell for `manual` mode; the order card shows per-line state (dot) and a *Ready* badge,
+   with a sound, when the last line is ready; a "Ready for pickup" list for counter service.
+3. **Manager:** Settings → Kitchen (stations, category and item mapping, send mode, thresholds), and a Tablets screen entry
+   for enrolling a kitchen device.
+4. **Offline ticket:** a 58 mm slip with table, round, lines, time; printed by the counter when sync is down or the kitchen
+   has not been heard from for N minutes (setting).
+5. Later: a customer-facing "now serving" board (token numbers) — a read-only view of ready tickets, no new data.
+
+All strings go through `t()` with Hindi entries; the kitchen board is the screen most likely to be read in Hindi.
+
+## Steps
+
+Order matters: the event schema first, because it is the hardest to change later.
+
+| # | Step | Model | Done when |
+|---|------|-------|-----------|
+| 1 | **Events and ingest.** Schema v3, new event types (including `order.line_noted`, so the schema bumps once), fold of line state and notes, ingest rules 1 to 6, N-1 path, seed, shared and API tests, fault-injection cases (duplicate, reorder, bump after void, two kitchens bump) | HIGH | tests green on real Postgres after `up:fresh:test`; mutants for each rule caught |
+| 2 | **Kitchen role, device and pull.** `kitchen` role and permission, `counter.kind`, enrolling a kitchen tablet, manager creates kitchen staff, `/sync/orders` returns fired rounds, stream nudge on fire and on bump. One implicit station | HIGH | permission matrix test with the new column; a kitchen device cannot sell or open a shift, a kitchen user cannot sign in on a till (tested); cross-outlet and cross-tenant reads refused; mutants |
+| 3 | **Stations (optional, Q-K6).** `station` table, category and item mapping, Settings → Kitchen. Skip until a customer has more than one cooking place | HIGH (RLS, scope), STANDARD (screen) | RLS test per new table, route-scope test, Settings browser check at 1024 and 820 wide |
+| 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | tablet unit tests; browser run of both modes, including a noted line staying separate from an unnoted one |
+| 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | `scripts/browser-kitchen.mjs` at 1024x768, 820x1180 and 1920x1080, two real pages (counter and kitchen) in one run |
+| 6 | **Online orders on the board.** Fired on receipt, countdown, last ready calls the existing status route | HIGH (touches the provider state machine) | integration test; bump drives `ready` and the guard trigger still holds |
+| 7 | **Offline ticket (optional, Q-K3).** Print when sync is down or the kitchen is silent | STANDARD | browser run with the network cut: ticket prints, sale completes, nothing is lost when sync returns |
+| 8 | **Reports.** Prep time per station and item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | report test with known timestamps; `EXPLAIN` not needed at this size |
+| 9 | Customer "now serving" board | STANDARD | optional; only if asked for |
+
+Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
+they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real
+browser at tablet size; green unit tests are not enough. Run the mutation runner once at the end, in the background.
+
+## Decisions and open questions
+
+Decided 2026-11-28:
+
+- **Q-K1 (PLAN Q13).** Not needed for the first pilot. Built in the wait for hosting (Q4), so it does not displace phase 11
+  step 6 when hosting arrives.
+- **Q-K2.** Hardware is a tablet. Design for 10" touch, landscape first.
+- **Q-K3.** Online only (see "The hard problem"). The paper ticket is optional (step 7).
+- **Q-K4.** The kitchen signs in like a waiter: a staff role created by the manager.
+- **Q-K5.** By PIN.
+
+- **Q-K6. Stations.** One screen showing everything. Step 3 (stations) stays in the plan but is skipped until a real
+  customer has two or more cooking places. Nothing else depends on it.
+- **Q-K7. Notes.** Yes: a short note on each line ("no onion"), with a manager-kept quick-pick list (rule 6, step 1 and 4).
+  Priced modifiers and variants (extra cheese for +₹20, half/full) are a different feature, still "next after tables" in
+  PLAN.md, and are not in this plan.
+
+Not decided, assumed until told otherwise:
+
+- **Q-K8. Course timing.** Starters before mains, hold and release. **Default: no; everything fires at once.**
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| Kitchen goes blank offline while sales continue | Loud connection bar; optional paper fallback ticket (step 7). Accepted by the owner (Q-K3) |
+| Cancelled or changed line unseen, food wasted or wrong | Flash until acknowledged, rule 1, a test |
+| Wrong bump of a ticket | Recall within 2 minutes, last-5 strip |
+| Bumps stored per device clock | Order by device sequence (7.6); ages shown from server `received_at` when the clock is skewed |
+| Scope creep into recipes, stock, modifiers | Out of this plan; notes are in (Q-K7), priced modifiers and variants are not |
+| Event schema churn | Step 1 first, with the N-1 path tested |
