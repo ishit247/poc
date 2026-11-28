@@ -48,6 +48,8 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       const row = await withTenant(p.tenantId, async (c) => {
         const r = await c.query('INSERT INTO counter (tenant_id, outlet_id, code, kind) VALUES ($1,$2,$3,$4) RETURNING id, code, kind',
           [p.tenantId, ps.data.id, b.data.code, b.data.kind]);
+        // The outlet's pulled row says whether it has a kitchen (sync.ts `hasKitchen`): restamp it so tills learn of this one.
+        if (b.data.kind === 'kitchen') await c.query('UPDATE outlet SET table_mode = table_mode WHERE id = $1', [ps.data.id]);
         await audit(c, { tenantId: p.tenantId, actorKind: 'user', actorId: p.userId, action: 'counter.create', entity: 'counter', entityId: r.rows[0].id, detail: { outletId: ps.data.id, ...b.data } });
         return r.rows[0];
       });

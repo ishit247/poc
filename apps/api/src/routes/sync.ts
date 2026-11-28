@@ -41,7 +41,10 @@ const PULL_SQL = `
   UNION ALL
   SELECT 'outlet', id, version, false,
          jsonb_build_object('menuMode', menu_mode, 'gstEnabled', gst_enabled, 'gstin', gstin, 'address', address, 'fssaiNo', fssai_no,
-                            'tableMode', table_mode)
+                            'tableMode', table_mode,
+                            -- A till offers Send to kitchen only here. Counters are never deleted and never change kind,
+                            -- so creating a kitchen counter (admin.ts, which restamps this row) is the only change.
+                            'hasKitchen', EXISTS (SELECT 1 FROM counter k WHERE k.outlet_id = outlet.id AND k.kind = 'kitchen'))
     FROM outlet WHERE version > $1 AND id = $2
   UNION ALL
   -- This outlet's table slots (PLAN D14); a removed table is a tombstone.
@@ -56,7 +59,8 @@ const PULL_SQL = `
   SELECT 'tenant_setting', tenant_id, version, false,
          jsonb_build_object('maxLineQty', max_line_qty, 'gstRounding', gst_rounding,
                             'billRoundTo', bill_round_to, 'offlineDays', offline_days, 'refundReasons', to_jsonb(refund_reasons),
-                            'discountMaxBp', discount_max_bp, 'discountReasons', to_jsonb(discount_reasons))
+                            'discountMaxBp', discount_max_bp, 'discountReasons', to_jsonb(discount_reasons),
+                            'lineNotes', to_jsonb(line_notes))
     FROM tenant_setting WHERE version > $1
   UNION ALL
   -- The logo's bytes are not in pull: only its hash and type, so a tablet fetches /branding/logo when the hash changes.
@@ -141,6 +145,8 @@ const ORDERS_SQL = `
 // cooked (rule 5), and a line removed or voided after the fire stays, shown as cancelled, until the kitchen bumps it
 // (rules 1 and 2). Such a visit is sent with all its events, to fold with the shared `foldOrder`; any other changed visit
 // is sent with `events` null, so the board drops it. `fresh=1` skips visits that are not on the board, as for a till.
+// `voided`: each line's quantity on the visit's void sales, which the fold cannot know, so the board shows it cancelled.
+// ON_BOARD mirrors `onBoard` (packages/shared/src/order.ts).
 const ON_BOARD = `EXISTS (SELECT 1 FROM sale_line l JOIN sale s ON s.id = l.sale_id
                    WHERE s.order_root_id = v.root_id AND l.fired_round IS NOT NULL AND l.ready_at IS NULL AND l.served_at IS NULL)`;
 const KITCHEN_ORDERS_SQL = `
@@ -151,7 +157,10 @@ const KITCHEN_ORDERS_SQL = `
      ORDER BY v.version
      LIMIT ${ORDER_PAGE + 1}
   )
-  SELECT p.root_id, p.version, CASE WHEN p.on_board THEN ${VISIT_EVENTS} END AS events
+  SELECT p.root_id, p.version, CASE WHEN p.on_board THEN ${VISIT_EVENTS} END AS events,
+         CASE WHEN p.on_board THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('lineId', l.line_id, 'qty', l.qty))
+                                               FROM sale_line l JOIN sale s ON s.id = l.sale_id
+                                              WHERE s.order_root_id = p.root_id AND s.status = 'void' AND l.removed_at IS NULL), '[]'::jsonb) END AS voided
     FROM page p
    ORDER BY p.version`;
 
@@ -212,7 +221,7 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
       cursor: last ? Number(last.version) : q.data.cursor,
       hasMore,
       visits: page.map((r) => kitchen
-        ? { rootId: r.root_id, version: Number(r.version), events: r.events }
+        ? { rootId: r.root_id, version: Number(r.version), events: r.events, voided: r.voided }
         : { rootId: r.root_id, version: Number(r.version), sales: r.sales ?? [], open: r.open }),
     };
   });

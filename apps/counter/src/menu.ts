@@ -1,6 +1,7 @@
 // Builds the sellable menu from the pulled rows, with the same resolveMenu() the server uses.
 import { DEFAULT_SETTINGS, resolveMenu, type MenuEntry, type TradingSettings } from '@pos/shared';
 import { db, getMeta } from './db.ts';
+import type { Actor } from './sale.ts';
 
 export interface MenuView {
   categories: { id: string; name: string; code: string; sortOrder: number }[];
@@ -11,7 +12,7 @@ export interface MenuView {
   tags: { id: string; name: string; sortOrder: number }[];
   settings: TradingSettings;
   menuVersion: number;
-  staff: { id: string; name: string; role: 'cashier' | 'waiter'; pinVerifier: string }[];
+  staff: { id: string; name: string; role: Actor['role']; pinVerifier: string }[];
 }
 
 export async function loadMenu(): Promise<MenuView> {

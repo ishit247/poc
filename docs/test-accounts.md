@@ -48,8 +48,9 @@ Shared password for every web login: `dev-password-123`. Shared staff PIN: `4829
 | "Waiter 1" / "Waiter 2" | waiter | PIN `482913`, on an enrolled tablet | Jaika Restaurant |
 | "Kitchen" | kitchen | PIN `482913`, on a tablet enrolled to K1 only | each restaurant |
 
-K1 is hidden from the enrolment-code picker until the kitchen board is built (docs/kitchen-display-plan.md step 5). The test
-fixture (`up:fresh:test`) has the same shape: every outlet has K1 and a "<outlet> kitchen" user.
+A tablet enrolled to K1 ("K1 · Kitchen board" in the enrolment-code picker) opens the kitchen board, not the till
+(docs/kitchen-display-plan.md step 5). The test fixture (`up:fresh:test`) has the same shape: every outlet has K1 and a
+"<outlet> kitchen" user.
 
 Managers see only their own restaurant, so signing in as `a1` and looking for Jaika data is a valid isolation check.
 

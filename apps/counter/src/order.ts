@@ -21,7 +21,7 @@
 //   turns it into this device's paid `sales` row, see `payOrder`). A cashier, or the waiter who opened it, may void it
 //   here too (step 7c, `voidOrder`).
 import {
-  addItem, foldOrder, liveLines, mergesInto, openLines, savedDiscount, totals, DEFAULT_SETTINGS, OrderEvent, ORDER_SCHEMA_VERSION,
+  addItem, foldOrder, lineNote, lineStage, liveLines, mergesInto, openLines, savedDiscount, totals, DEFAULT_SETTINGS, LINE_NOTE_MAX, OrderEvent, ORDER_SCHEMA_VERSION,
   type BillDiscount, type Cart, type ClosedLine, type MenuEntry, type OrderEnvelope, type OrderOpened, type TradingSettings,
 } from '@pos/shared';
 import { db, getMeta, type DeviceInfo, type LocalSale, type VisitRow } from './db.ts';
@@ -104,7 +104,7 @@ function checkMayDiscount(actor: Actor): void {
 const ALL = () => [db.sales, db.outbox, db.meta, db.orderEvents, db.entities, db.visits];
 
 /** A device time for the next order event: now, or the last one stamped if the clock went back. Call inside the transaction. */
-async function stamp(now: Date): Promise<string> {
+export async function stamp(now: Date): Promise<string> {
   const last = await getMeta('eventClock');
   const t = Math.max(now.getTime(), last ? Date.parse(last) : 0);
   const at = new Date(t).toISOString();
@@ -112,7 +112,8 @@ async function stamp(now: Date): Promise<string> {
   return at;
 }
 
-async function write(device: DeviceInfo, payload: OrderEvent): Promise<void> {
+/** Queues an order event and keeps its copy for the fold, under the same seq. Call inside the transaction. */
+export async function write(device: DeviceInfo, payload: OrderEvent): Promise<void> {
   const seq = await queue(payload);
   await db.orderEvents.add({ deviceId: device.deviceId, seq, saleId: payload.saleId, payload });
 }
@@ -164,7 +165,10 @@ async function refold(device: DeviceInfo, rootId: string, settings: TradingSetti
   const { anomalies: _stale, ownerDeviceId: _owner, saved: _oldSaved, ...rest } = base;
   const next: LocalSale = {
     ...rest, id: saleId, rootId, tableId: fold.tableId ?? base.tableId,
-    lines: live.map((l, i) => ({ lineId: l.lineId, itemId: l.itemId, name: l.name, unitPaise: l.unitPaise, gstRateBp: l.gstRateBp, qty: l.qty, netPaise: t.lines[i]!.net, taxPaise: t.lines[i]!.tax })),
+    lines: live.map((l, i) => ({
+      lineId: l.lineId, itemId: l.itemId, name: l.name, unitPaise: l.unitPaise, gstRateBp: l.gstRateBp, qty: l.qty, netPaise: t.lines[i]!.net, taxPaise: t.lines[i]!.tax,
+      note: l.note, prep: l.prep,
+    })),
     subtotalPaise: t.subtotal, taxPaise: t.tax, roundOffPaise: t.roundOff, totalPaise: t.total,
     ...(fold.anomalies.length ? { anomalies: fold.anomalies.map((a) => a.kind) } : {}),
     ...(mine ? {} : { ownerDeviceId: visit!.ownerDeviceId }),
@@ -289,7 +293,8 @@ export async function addToOrder(args: {
     const events = await visitEvents(root, await db.visits.get(root));
     const mine = new Set(events
       .filter((e) => e.deviceId === device.deviceId && e.payload.type === 'order.line_added').map((e) => (e.payload as { lineId: string }).lineId));
-    // The shared add-merge rule (`mergesInto`): same item, same note (none yet: notes come with kitchen step 4), not fired.
+    // The shared add-merge rule (`mergesInto`): same item, same note, not fired. An add carries no note (one is set on
+    // the line afterwards, `noteLine`), so it merges only into an unnoted line: a noted line stays apart (kitchen rule 6).
     const folded = new Map(foldOrder(root, events).lines.map((l) => [l.lineId, l]));
     const same = sale.lines.find((l) => mine.has(l.lineId!) && folded.has(l.lineId!) && mergesInto(folded.get(l.lineId!)!, entry.itemId, null));
     if (same) {
@@ -372,6 +377,85 @@ export async function voidOrder(args: { device: DeviceInfo; actor: Actor; saleId
       }
     }
     return voided;
+  });
+}
+
+// --- kitchen (phase 13 step 4, docs/kitchen-display-plan.md). Prep is state on lines, never money: none of these
+// touches a total. Any cashier or waiter may do them on any open order of the outlet (D18); the server checks the same
+// (order-ingest.ts `applyLineStep`).
+
+/** Whether this outlet has a kitchen tablet (pulled; sync.ts `hasKitchen`). Without one, Send is not offered. */
+export async function hasKitchen(): Promise<boolean> {
+  const outlet = (await db.entities.where('type').equals('outlet').toArray())[0];
+  return outlet?.data.hasKitchen === true;
+}
+
+type OrderLine = LocalSale['lines'][number];
+/** Lines Send would send: live lines the kitchen has not been told about. */
+export const unsentLines = (o: Pick<LocalSale, 'lines'>): OrderLine[] => o.lines.filter((l) => !l.prep?.fired);
+/** Lines Served would hand over: ready and not yet served. */
+const readyLines = (o: Pick<LocalSale, 'lines'>): OrderLine[] => o.lines.filter((l) => l.prep && lineStage(l.prep) === 'ready');
+/** Ready for pickup: something sent is ready, and nothing sent is still waiting or cooking. */
+export function orderReady(o: Pick<LocalSale, 'lines'>): boolean {
+  const sent = o.lines.filter((l) => l.prep?.fired).map((l) => lineStage(l.prep!));
+  return sent.includes('ready') && sent.every((s) => s === 'ready' || s === 'served');
+}
+
+/**
+ * Sets a line's kitchen note; '' clears it. Free text or one from the manager's list, checked like the event (`lineNote`:
+ * at most 80 characters, plain text). Setting the note it already has writes nothing. A note set after the line was sent
+ * shows on the kitchen board as NOTE CHANGED (rule 6).
+ */
+export async function noteLine(args: {
+  device: DeviceInfo; actor: Actor; settings: TradingSettings; saleId: string; lineId: string; note: string; now?: Date;
+}): Promise<LocalSale> {
+  const { device, actor, settings, lineId } = args;
+  const checked = lineNote.safeParse(args.note);
+  if (!checked.success) throw new Error(`Keep the note to ${LINE_NOTE_MAX} characters of plain text.`);
+  const note = checked.data;
+  return db.transaction('rw', ALL(), async () => {
+    const sale = await openOrderRow(args.saleId);
+    const line = sale.lines.find((l) => l.lineId === lineId);
+    if (!line) throw new Error('That line is not on this order.');
+    if ((line.note ?? '') === note) return sale;
+    await write(device, { type: 'order.line_noted', schemaVersion: ORDER_SCHEMA_VERSION, saleId: rootOf(sale), lineId, note, by: actor.id, at: await stamp(args.now ?? new Date()) });
+    return refolded(device, sale, settings);
+  });
+}
+
+/**
+ * Sends the order's unsent lines to the kitchen as its next round (`order.fired`), with the quantity and note shown now:
+ * what the kitchen was told, which later changes are measured against (rules 1 and 6). The round is one more than the
+ * highest this device has seen on the visit; two devices sending offline at once may both send round 2, which the board
+ * shows as two tickets (the server numbers nothing).
+ */
+export async function sendOrder(args: { device: DeviceInfo; actor: Actor; settings: TradingSettings; saleId: string; now?: Date }): Promise<LocalSale> {
+  const { device, actor, settings } = args;
+  return db.transaction('rw', ALL(), async () => {
+    const sale = await openOrderRow(args.saleId);
+    const lines = unsentLines(sale);
+    if (lines.length === 0) throw new Error('Nothing new to send to the kitchen.');
+    const root = rootOf(sale);
+    const fold = foldOrder(root, await visitEvents(root, await db.visits.get(root)));
+    const round = 1 + Math.max(0, ...fold.lines.map((l) => l.prep.fired?.round ?? 0));
+    await write(device, {
+      type: 'order.fired', schemaVersion: ORDER_SCHEMA_VERSION, saleId: root, round,
+      lines: lines.map((l) => ({ lineId: l.lineId!, qty: l.qty, note: l.note ?? null })), by: actor.id, at: await stamp(args.now ?? new Date()),
+    });
+    return refolded(device, sale, settings);
+  });
+}
+
+/** Marks every ready line of the order handed to the customer (`order.line_served`, one per line). */
+export async function serveOrder(args: { device: DeviceInfo; actor: Actor; settings: TradingSettings; saleId: string; now?: Date }): Promise<LocalSale> {
+  const { device, actor, settings } = args;
+  return db.transaction('rw', ALL(), async () => {
+    const sale = await openOrderRow(args.saleId);
+    const lines = readyLines(sale);
+    if (lines.length === 0) throw new Error('Nothing on this order is ready yet.');
+    const at = await stamp(args.now ?? new Date());
+    for (const l of lines) await write(device, { type: 'order.line_served', schemaVersion: ORDER_SCHEMA_VERSION, saleId: rootOf(sale), lineId: l.lineId!, by: actor.id, at });
+    return refolded(device, sale, settings);
   });
 }
 

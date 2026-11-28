@@ -302,6 +302,22 @@ test('kitchen step 2: PIN sign-in and the staff pull follow the tablet kind; the
     'a rename cannot change the kind');
 });
 
+test('kitchen step 4: a till learns its outlet has a kitchen from the outlet row, and of a new kitchen counter on its next pull', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const pull = async (cursor: number) => (await app.inject({ method: 'GET', url: `/sync/pull?cursor=${cursor}`, headers: { authorization: `Device ${t.cred}` } })).json() as
+    { cursor: number; changes: { type: string; data: { hasKitchen?: boolean } }[] };
+  let page = await pull(0);
+  const outlet = page.changes.filter((x) => x.type === 'outlet');
+  assert.deepEqual(outlet.map((x) => x.data.hasKitchen), [true], 'the seed gives the outlet a kitchen counter, K1');
+  while (page.changes.length) page = await pull(page.cursor);
+  const mgr = (await app.inject({ method: 'POST', url: '/login', headers: { host: hostFor(A) }, payload: { email: 'a1@example.test', password: 'dev-password-123' } })).json().token as string;
+  const made = await app.inject({ method: 'POST', url: `/outlets/${t.outletId}/counters`, headers: bearer(mgr), payload: { code: `KY${crypto.randomUUID().slice(0, 6)}`, kind: 'kitchen' } });
+  assert.equal(made.statusCode, 201, made.body);
+  const after = await pull(page.cursor);
+  assert.deepEqual(after.changes.filter((x) => x.type === 'outlet').map((x) => x.data.hasKitchen), [true], 'creating a kitchen counter restamps the outlet');
+});
+
 test('kitchen step 2: the kitchen pull holds a visit while a fired line is not ready, paid or not, and drops it after the bump', async () => {
   const app = buildApp();
   const t = await Tab.enrol(app);
@@ -309,7 +325,7 @@ test('kitchen step 2: the kitchen pull holds a visit while a fired line is not r
   const pull = async (tab: Tab, cursor = 0, fresh = false) => {
     const r = await app.inject({ method: 'GET', url: `/sync/orders?cursor=${cursor}${fresh ? '&fresh=1' : ''}`, headers: { authorization: `Device ${tab.cred}` } });
     assert.equal(r.statusCode, 200, r.body);
-    return r.json() as { cursor: number; hasMore: boolean; visits: { rootId: string; events?: { payload: { type: string } }[] | null; open?: unknown }[] };
+    return r.json() as { cursor: number; hasMore: boolean; visits: { rootId: string; events?: { payload: { type: string } }[] | null; voided?: { lineId: string; qty: number }[] | null; open?: unknown }[] };
   };
   /** Every page from `cursor` on, as a tablet would read them: the latest word on each visit. */
   const pullAll = async (tab: Tab, fresh = false, cursor = 0) => {
@@ -343,7 +359,10 @@ test('kitchen step 2: the kitchen pull holds a visit while a fired line is not r
   // Rule 1: a fired line voided with its order stays on the board until the kitchen bumps it.
   const [v, lv] = ids(2);
   await t.push([t.open(v!, await t.newTable()), t.add(v!, lv!, 1), t.fire(v!, 1, [[lv!, 1, null]]), t.voided(v!)]);
-  assert.ok((await visit(v!))?.events?.some((e) => e.payload.type === 'order.fired'), 'void after the fire: still on the board');
+  const voidedOn = await visit(v!);
+  assert.ok(voidedOn?.events?.some((e) => e.payload.type === 'order.fired'), 'void after the fire: still on the board');
+  assert.deepEqual(voidedOn?.voided, [{ lineId: lv, qty: 1 }], 'with the voided quantity, so the board shows it cancelled');
+  assert.deepEqual(on?.voided, [], 'nothing voided on the first visit');
   await k.push([k.step('kitchen.line_ready', v!, lv!)]);
   assert.equal((await visit(v!))?.events, null);
   // Scope: a kitchen tablet of another outlet never sees this outlet's visits.

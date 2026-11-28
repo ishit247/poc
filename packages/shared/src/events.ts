@@ -1,7 +1,7 @@
 // Outbox event payloads. Each carries a schema version so an old tablet's queued
 // events stay readable after the server learns a new shape (phase 4 ingests them).
 import { z } from 'zod';
-import { QTY_CAP_MAX } from './settings.ts';
+import { lineNote, QTY_CAP_MAX } from './settings.ts';
 
 export const EVENT_SCHEMA_VERSION = 1;
 
@@ -65,10 +65,7 @@ const sinceV3 = z.literal(3);
 const businessDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const deviceTime = z.string().datetime({ offset: true });
 
-// A line's kitchen note ("no onion"), rule 6 of the kitchen plan: plain text, no control characters (a newline or an
-// escape would break a ticket's layout), at most LINE_NOTE_MAX characters. No effect on price, GST or totals.
-export const LINE_NOTE_MAX = 80; // the CHECK on sale_line.note in 0004
-const noteText = z.string().trim().max(LINE_NOTE_MAX).regex(/^[^\p{Cc}]*$/u, { message: 'a note is plain text' });
+const noteText = lineNote; // a line's kitchen note, rule 6 (settings.ts)
 
 const paymentFields = {
   type: z.literal('payment.taken'),

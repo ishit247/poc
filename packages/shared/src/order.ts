@@ -206,10 +206,24 @@ export const mergesInto = (l: FoldedLine, itemId: string, note: string | null): 
  * What changed on a fired line since the kitchen was told (kitchen rules 1 and 6), or null for a line never fired.
  * The kitchen board flashes a cancelled line, a quantity change (`qtyDelta`, e.g. -1) and a changed note until acknowledged.
  */
-export function sinceFired(l: FoldedLine): { cancelled: boolean; qtyDelta: number; noteChanged: boolean } | null {
+export function sinceFired(l: FoldedLine, voidQty = 0): { cancelled: boolean; qtyDelta: number; noteChanged: boolean } | null {
+  // `voidQty`: how much of the line sits on voided sales of the visit (the kitchen pull's `voided`); the fold alone cannot
+  // tell, because `order.voided` closes a sale and is not folded.
   const f = l.prep.fired;
-  return f && { cancelled: l.removedAt !== null, qtyDelta: l.qty - f.qty, noteChanged: l.note !== f.note };
+  const left = l.qty - voidQty;
+  return f && { cancelled: l.removedAt !== null || left <= 0, qtyDelta: left - f.qty, noteChanged: l.note !== f.note };
 }
+
+/**
+ * Whether a line is on the kitchen board: fired, and neither ready nor served, whatever became of it since (a cancelled
+ * line stays until the kitchen clears it: rules 1 and 2). Mirror: `ON_BOARD` in apps/api/src/routes/sync.ts.
+ */
+export const onBoard = (p: LinePrep): boolean => p.fired !== null && p.readyAt === null && p.servedAt === null;
+
+/** Where a line is in the kitchen, for a dot on the order card and the board: not sent, sent, cooking, ready, handed over. */
+export type LineStage = 'new' | 'sent' | 'cooking' | 'ready' | 'served';
+export const lineStage = (p: LinePrep): LineStage =>
+  !p.fired ? 'new' : p.servedAt ? 'served' : p.readyAt ? 'ready' : p.startedAt ? 'cooking' : 'sent';
 
 /** A wrong bump can be recalled for this long after the ready (kitchen plan). */
 export const RECALL_WINDOW_MS = 2 * 60_000;

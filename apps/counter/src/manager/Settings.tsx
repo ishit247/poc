@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DEFAULT_SETTINGS, parsePercentBp, LOGO_MAX_BYTES, LOGO_TYPES, QTY_CAP_MAX, REFUND_REASON_MAX, REFUND_REASONS_MAX, ROUND_OFF_STEPS, type TradingSettings } from '@pos/shared';
+import { DEFAULT_SETTINGS, parsePercentBp, LINE_NOTE_MAX, LINE_NOTES_MAX, LOGO_MAX_BYTES, LOGO_TYPES, QTY_CAP_MAX, REFUND_REASON_MAX, REFUND_REASONS_MAX, ROUND_OFF_STEPS, TradingSettings } from '@pos/shared';
 import { api, type Me } from './api.ts';
 import { useT } from '../i18n.ts';
 
@@ -53,6 +53,8 @@ function reasonLines(text: string): string[] {
   return text.split('\n').map((x) => x.trim()).filter((x) => x && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase()));
 }
 const listOk = (xs: readonly string[]) => xs.length <= REFUND_REASONS_MAX && xs.every((x) => x.length <= REFUND_REASON_MAX);
+// Kitchen notes: the shared `lineNotes` schema's limits (settings.ts).
+const notesOk = (xs: readonly string[]) => TradingSettings.shape.lineNotes.safeParse(xs).success;
 
 function Trading({ token }: { token: string }) {
   const tx = useT();
@@ -66,9 +68,10 @@ function Trading({ token }: { token: string }) {
   const [reasons, setReasons] = useState(DEFAULT_SETTINGS.refundReasons.join('\n'));
   const [cap, setCap] = useState(String(DEFAULT_SETTINGS.discountMaxBp / 100));
   const [dReasons, setDReasons] = useState(DEFAULT_SETTINGS.discountReasons.join('\n'));
+  const [notes, setNotes] = useState(DEFAULT_SETTINGS.lineNotes.join('\n'));
   const adopt = (v: TradingSettings) => {
     setSaved(v); setS(v); setQty(String(v.maxLineQty)); setDays(String(v.offlineDays)); setReasons(v.refundReasons.join('\n'));
-    setCap(String(v.discountMaxBp / 100)); setDReasons(v.discountReasons.join('\n'));
+    setCap(String(v.discountMaxBp / 100)); setDReasons(v.discountReasons.join('\n')); setNotes(v.lineNotes.join('\n'));
   };
   useEffect(() => {
     void api('/settings', token).then((r) => { if (r.status === 200) adopt(r.body as TradingSettings); else setError(tx('Could not load the settings.')); })
@@ -82,13 +85,16 @@ function Trading({ token }: { token: string }) {
   const dList = useMemo(() => reasonLines(dReasons), [dReasons]);
   const reasonsOk = listOk(list);
   const dReasonsOk = listOk(dList);
+  const nList = useMemo(() => reasonLines(notes), [notes]);
+  const nOk = notesOk(nList);
   const capBp = parsePercentBp(cap);
-  const next: TradingSettings = { ...s, maxLineQty: q, offlineDays: d, refundReasons: list, discountMaxBp: capBp ?? 0, discountReasons: dList };
+  const next: TradingSettings = { ...s, maxLineQty: q, offlineDays: d, refundReasons: list, discountMaxBp: capBp ?? 0, discountReasons: dList, lineNotes: nList };
   const changed = !!saved && JSON.stringify(next) !== JSON.stringify(saved);
   const reasonsWhy = tx('up to {a}, each up to {b} letters', { a: REFUND_REASONS_MAX, b: REFUND_REASON_MAX });
   const why = !qtyOk ? tx('Quantity limit: 1 to {n}', { n: QTY_CAP_MAX }) : !daysOk ? tx('Offline days: 1 to 60')
     : !reasonsOk ? `${tx('Refund reasons')}: ${reasonsWhy}` : capBp === null ? tx('Largest discount: 0 to 100 (%)')
-    : !dReasonsOk ? `${tx('Discount reasons')}: ${reasonsWhy}` : !changed ? tx('Nothing changed') : undefined;
+    : !dReasonsOk ? `${tx('Discount reasons')}: ${reasonsWhy}`
+    : !nOk ? `${tx('Kitchen notes')}: ${tx('up to {a}, each up to {b} letters', { a: LINE_NOTES_MAX, b: LINE_NOTE_MAX })}` : !changed ? tx('Nothing changed') : undefined;
 
   const save = async () => {
     setBusy(true); setError(''); setDone(false);
@@ -130,6 +136,10 @@ function Trading({ token }: { token: string }) {
         <label className="m-field">{tx('Discount reasons, one per line (cashiers pick one or type their own)')}
           <textarea data-testid="set-discount-reasons" rows={4} value={dReasons} onChange={(e) => { setDReasons(e.target.value); setDone(false); }} />
           {!dReasonsOk && <span className="error" role="alert">{tx('Up to {a} reasons, each up to {b} letters.', { a: REFUND_REASONS_MAX, b: REFUND_REASON_MAX })}</span>}
+        </label>
+        <label className="m-field">{tx('Kitchen notes, one per line (staff tap one onto an order line, or type their own)')}
+          <textarea data-testid="set-line-notes" rows={5} value={notes} onChange={(e) => { setNotes(e.target.value); setDone(false); }} />
+          {!nOk && <span className="error" role="alert">{tx('Up to {a} notes, each up to {b} letters of plain text.', { a: LINE_NOTES_MAX, b: LINE_NOTE_MAX })}</span>}
         </label>
         <p className="muted">{tx('Tablets use new rules after their next sync. Bills already rung up keep the rules they were made under.')}</p>
         <Note ok={done} error={error} />

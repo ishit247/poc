@@ -22,9 +22,8 @@ export function EnrolCodeMaker({ token, onUseCode, onBack }: { token: string; on
   useEffect(() => {
     void api('/me', token).then((r) => {
       if (r.status !== 200) { setError(t('Could not load your outlets.')); return; }
-      // Tills only until this build has the kitchen board (docs/kitchen-display-plan.md step 5): a tablet enrolled to a
-      // kitchen counter would open the till screen, and the server refuses every sale from it (wrong_device_kind).
-      const list = (r.body.outlets as OutletWithCounters[]).map((o) => ({ ...o, counters: o.counters.filter((k) => k.kind === 'till') }));
+      // Tills first, so the usual choice is the default; a kitchen counter makes a kitchen board (docs/kitchen-display-plan.md step 5).
+      const list = (r.body.outlets as OutletWithCounters[]).map((o) => ({ ...o, counters: [...o.counters].sort((a, b) => Number(a.kind === 'kitchen') - Number(b.kind === 'kitchen')) }));
       setOutlets(list);
       const first = list[0];
       if (first) { setOutletId(first.id); setCounterId(first.counters[0]?.id ?? ''); }
@@ -88,7 +87,7 @@ export function EnrolCodeMaker({ token, onUseCode, onBack }: { token: string; on
           </label>
           <div className="m-field">{t('Counter')}
             <div className="en-choice" role="group" aria-label={t('Counter')}>
-              {outlet?.counters.map((k) => <button key={k.id} data-testid={`code-counter-${k.code}`} className={k.id === counterId ? 'active' : ''} aria-pressed={k.id === counterId} onClick={() => setCounterId(k.id)}>{k.code}</button>)}
+              {outlet?.counters.map((k) => <button key={k.id} data-testid={`code-counter-${k.code}`} className={k.id === counterId ? 'active' : ''} aria-pressed={k.id === counterId} onClick={() => setCounterId(k.id)}>{k.kind === 'kitchen' ? `${k.code} · ${t('Kitchen board')}` : k.code}</button>)}
             </div>
           </div>
           <button data-testid="code-make" className="primary block" disabled={busy || !counterId} onClick={make}>{busy ? t('Creating…') : t('Create code')}</button>

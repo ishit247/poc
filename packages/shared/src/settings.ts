@@ -8,6 +8,13 @@ export const ROUND_OFF_STEPS = [0, 10, 50, 100] as const; // paise; 0 = no bill 
 export const REFUND_REASONS_MAX = 10; // the CHECK on tenant_setting.refund_reasons in 0004
 export const REFUND_REASON_MAX = 60;
 
+// A line's kitchen note ("no onion"), rule 6 of the kitchen plan: plain text, no control characters (a newline or an
+// escape would break a ticket's layout), at most LINE_NOTE_MAX characters. No effect on price, GST or totals. The order
+// events (events.ts) and the manager's quick-pick list below both use it.
+export const LINE_NOTE_MAX = 80; // the CHECK on sale_line.note in 0004
+export const LINE_NOTES_MAX = 20; // the CHECK on tenant_setting.line_notes in 0004
+export const lineNote = z.string().trim().max(LINE_NOTE_MAX).regex(/^[^\p{Cc}]*$/u, { message: 'a note is plain text' });
+
 // A manager-kept list of reasons (refunds, discounts): short, each one once. Its length limit is the CHECK in 0004.
 const reasonList = z.array(z.string().trim().min(1).max(REFUND_REASON_MAX)).max(REFUND_REASONS_MAX)
   .refine((xs) => new Set(xs.map((x) => x.toLowerCase())).size === xs.length, 'each reason once');
@@ -24,6 +31,9 @@ export const TradingSettings = z
     discountMaxBp: z.number().int().min(0).max(10000),
     /** Offered when a cashier gives a discount; a typed reason is still allowed. Same limits as refund reasons. */
     discountReasons: reasonList,
+    /** Kitchen notes offered on an order line (NoteDialog.tsx); a typed note is still allowed. Each one a valid line note. */
+    lineNotes: z.array(lineNote.min(1)).max(LINE_NOTES_MAX)
+      .refine((xs) => new Set(xs.map((x) => x.toLowerCase())).size === xs.length, 'each note once'),
   })
   .strict();
 
@@ -35,6 +45,7 @@ export const DEFAULT_SETTINGS: TradingSettings = {
   refundReasons: ['Wrong item served', 'Customer changed mind', 'Food quality', 'Item ran out', 'Charged by mistake'],
   discountMaxBp: 0,
   discountReasons: ['Staff meal', 'Regular customer', 'Complaint', 'Late order'],
+  lineNotes: ['No onion', 'No garlic', 'Less spicy', 'Extra spicy', 'Less oil', 'Parcel'],
 };
 
 export const LOGO_MAX_BYTES = 256 * 1024;

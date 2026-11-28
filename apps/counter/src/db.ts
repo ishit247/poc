@@ -2,7 +2,7 @@
 // with no network lives here: the pulled catalogue and staff, the receipt counter, open
 // orders, and the outbox of events waiting to sync (push is phase 4).
 import Dexie, { type Table } from 'dexie';
-import type { BillDiscount, ClosedLine, OrderEvent, OutboxEvent, PinAttemptState, ReceiptCounter, PaymentRecord } from '@pos/shared';
+import type { BillDiscount, ClosedLine, LinePrep, OrderEvent, OutboxEvent, PinAttemptState, ReceiptCounter, PaymentRecord } from '@pos/shared';
 
 export interface DeviceInfo {
   credential: string;
@@ -13,6 +13,8 @@ export interface DeviceInfo {
   counterCode: string;
   outletName: string;
   timezone: string;
+  /** What the counter it is enrolled to is (`/device/whoami`): absent on tablets enrolled before kitchens, which are all tills. */
+  counterKind?: 'till' | 'kitchen';
 }
 
 /** One pulled row, keyed by (type, id). Tombstones delete the row. */
@@ -65,7 +67,11 @@ export interface LocalSale {
   saved?: { discount: BillDiscount; problem: string | null; discountPaise: number; taxPaise: number; roundOffPaise: number; totalPaise: number };
   /** For an order, the LIVE lines only, each with its lineId; removed lines stay in the fold, not here. */
   /** `discountPaise` is the line's share of the bill discount; absent (0) until one is given at Pay. */
-  lines: { lineId?: string; itemId: string; name: string; unitPaise: number; gstRateBp: number; qty: number; netPaise: number; discountPaise?: number; taxPaise: number }[];
+  lines: {
+    lineId?: string; itemId: string; name: string; unitPaise: number; gstRateBp: number; qty: number; netPaise: number; discountPaise?: number; taxPaise: number;
+    /** An open order's line only (kitchen, docs/kitchen-display-plan.md): its note and where it is in the kitchen, from the fold. */
+    note?: string | null; prep?: LinePrep;
+  }[];
   subtotalPaise: number;
   /** The bill discount given at Pay (docs/discounts-plan.md), fixed once paid. Absent or null: none. */
   discount?: BillDiscount | null;
@@ -124,6 +130,21 @@ export interface VisitRow {
   view?: LocalSale;
 }
 
+/**
+ * A visit on a kitchen tablet's board, as `/sync/orders` last sent it to a kitchen device (docs/kitchen-display-plan.md
+ * step 5): its events and the quantity of each line on voided sales. The board is the fold of these plus this tablet's
+ * own kept events (kitchen.ts). `offBoard`: the server says nothing of it is waiting any more; the row stays while one of
+ * its readies can still be recalled, then goes. `seen`: per line, the change the kitchen acknowledged (a tap), so a
+ * CHANGED or NOTE CHANGED line stops flashing; kept on this tablet only.
+ */
+export interface KitchenVisitRow {
+  rootId: string;
+  events: { deviceId: string; seq: number; payload: OrderEvent }[];
+  voided: { lineId: string; qty: number }[];
+  offBoard?: boolean;
+  seen?: Record<string, string>;
+}
+
 /** The tenant's logo, cached so the header and receipt show it with no network. Keyed by content hash. */
 export interface LogoRow { sha: string; type: string; bytes: ArrayBuffer }
 
@@ -153,6 +174,7 @@ class CounterDb extends Dexie {
   itemImages!: Table<ItemImageRow, string>;
   orderEvents!: Table<OrderEventRow, [string, number]>;
   visits!: Table<VisitRow, string>;
+  kitchenVisits!: Table<KitchenVisitRow, string>;
 
   constructor() {
     super('counter');
@@ -170,6 +192,8 @@ class CounterDb extends Dexie {
     this.version(4).stores({ sales: 'id, status, createdBy, tableId', orderEvents: '[deviceId+seq], saleId' });
     // Phase 12 step 7: other devices' open orders, as pulled. New table only; nothing to upgrade.
     this.version(5).stores({ visits: 'rootId, openSaleId' });
+    // Phase 13 step 5: a kitchen tablet's board. New table only.
+    this.version(6).stores({ kitchenVisits: 'rootId' });
   }
 }
 

@@ -19,6 +19,12 @@ export function setTheme(v: Theme): void {
   document.documentElement.dataset.theme = v;
 }
 
+/** The kitchen board's sound on a new ticket: on unless this tablet turned it off (a silent kitchen). */
+export const getKitchenSound = (): boolean => read('pos.kitchenSound', ['on', 'off'], 'on') === 'on';
+export function setKitchenSound(on: boolean): void {
+  try { localStorage.setItem('pos.kitchenSound', on ? 'on' : 'off'); } catch { /* keep it for this session only */ }
+}
+
 /** Call once before the first render, so there is no flash of the wrong theme. */
 export function applyPrefs(): void {
   document.documentElement.dataset.font = getFont();

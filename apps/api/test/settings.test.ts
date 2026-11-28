@@ -58,13 +58,17 @@ test('settings: manager reads, validates, replaces; tablets of that tenant only 
                        { ...DEFAULT_SETTINGS, refundReasons: ['Cold', 'cold'] },
                        { ...DEFAULT_SETTINGS, discountMaxBp: -1 }, { ...DEFAULT_SETTINGS, discountMaxBp: 10001 }, { ...DEFAULT_SETTINGS, discountMaxBp: 2.5 },
                        { ...DEFAULT_SETTINGS, discountReasons: [''] }, { ...DEFAULT_SETTINGS, discountReasons: ['Staff', 'STAFF'] },
-                       { ...DEFAULT_SETTINGS, discountReasons: Array.from({ length: 11 }, (_, i) => `r${i}`) }]) {
+                       { ...DEFAULT_SETTINGS, discountReasons: Array.from({ length: 11 }, (_, i) => `r${i}`) },
+                       // Kitchen notes: each a valid line note (1..80, plain text), each once, at most 20 (0004 CHECK).
+                       { ...DEFAULT_SETTINGS, lineNotes: [''] }, { ...DEFAULT_SETTINGS, lineNotes: ['x'.repeat(81)] },
+                       { ...DEFAULT_SETTINGS, lineNotes: ['No\nonion'] }, { ...DEFAULT_SETTINGS, lineNotes: ['Parcel', 'PARCEL'] },
+                       { ...DEFAULT_SETTINGS, lineNotes: Array.from({ length: 21 }, (_, i) => `n${i}`) }]) {
       const r = await app.inject({ method: 'PUT', url: '/settings', headers: bearer(a1), payload: bad });
       assert.equal(r.statusCode, 400, JSON.stringify(bad));
     }
 
     const next = { maxLineQty: 12, gstRounding: 'down', billRoundTo: 50, offlineDays: 3, refundReasons: ['Cold tea', 'Spilt'],
-                   discountMaxBp: 1500, discountReasons: ['Teacher'] };
+                   discountMaxBp: 1500, discountReasons: ['Teacher'], lineNotes: ['No sugar', 'Jain'] };
     assert.equal((await app.inject({ method: 'PUT', url: '/settings', headers: bearer(a1), payload: next })).statusCode, 200);
     assert.deepEqual((await app.inject({ method: 'GET', url: '/settings', headers: bearer(a1) })).json(), next);
 

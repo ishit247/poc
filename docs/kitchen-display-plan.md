@@ -2,7 +2,7 @@
 
 # Kitchen screen (KDS) — plan
 
-Status: **planned 2026-11-28; steps 1 (events and ingest) and 2 (kitchen role, device and pull) done the same day; decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
+Status: **planned 2026-11-28; steps 1 (events and ingest), 2 (kitchen role, device and pull) and 4a (counter side, manual Send) done the same day; step 3 skipped (Q-K6); decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
 the first pilot; built while waiting for hosting (PLAN.md Q4). Model plan: **HIGH** for the event and ingest steps (sync, schema versions, scope), **STANDARD** for the
 screens. This is the "kitchen tickets" item that PLAN.md section 3 lists as "next after tables, not v1"; it becomes phase 13.
 
@@ -146,8 +146,8 @@ Order matters: the event schema first, because it is the hardest to change later
 | 1 | **Events and ingest.** Schema v3, new event types (including `order.line_noted`, so the schema bumps once), fold of line state and notes, ingest rules 1 to 6, N-1 path, seed, shared and API tests, fault-injection cases (duplicate, reorder, bump after void, two kitchens bump) | HIGH | **Done 2026-11-28.** After `up:fresh:test`: DB 51/51, API 283/283 (new `kitchen.test.ts` 11/11), shared 82/82 (10 new), tablet 105/105, typecheck clean; 47 new `kds-*` mutants plus 5 updated ones, 52/52 caught (`.validation/kds1-mutants.log`). Notes below |
 | 2 | **Kitchen role, device and pull.** `kitchen` role and permission, `counter.kind`, enrolling a kitchen tablet, manager creates kitchen staff, `/sync/orders` returns fired rounds, stream nudge on fire and on bump. One implicit station | HIGH | **Done 2026-11-28.** After `up:fresh:test`: API 286/286 (kitchen.test.ts 14/14), DB 51/51, shared 82/82, tablet 105/105, typecheck clean; 11 new `kds2-*` mutants plus 6 updated ones, 17/17 caught (`.validation/kds2-mutants.log`). No kitchen permission, by decision (notes below) |
 | 3 | **Stations (optional, Q-K6).** `station` table, category and item mapping, Settings → Kitchen. Skip until a customer has more than one cooking place | HIGH (RLS, scope), STANDARD (screen) | RLS test per new table, route-scope test, Settings browser check at 1024 and 820 wide |
-| 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | tablet unit tests; browser run of both modes, including a noted line staying separate from an unnoted one |
-| 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | `scripts/browser-kitchen.mjs` at 1024x768, 820x1180 and 1920x1080, two real pages (counter and kitchen) in one run |
+| 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | **4a done 2026-11-28** (manual Send only, by decision; notes below). After `up:fresh:test`: API 287/287, tablet 110/110 (new `kitchen.test.ts` 5/5), shared 82/82, typecheck clean; 13/13 mutants (11 new `kds4-*`, 2 moved; `.validation/kds4-mutants.log`); `browser-kitchen-counter.mjs` 45/45 (Edge, 1024x768 and 820x1180, cashier in a cafe and waiter at a table, with a real kitchen device pushing ready); `browser-sell` 30/30 and `browser-settings` 25/25 unchanged. **4b (pay-first sales to the kitchen) not built: deferred** |
+| 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | **Done 2026-11-28** (no station filter: step 3 skipped; notes below). After `up:fresh:test`: API 287/287 (kitchen pull now sends `voided`), shared 83/83, tablet 118/118 (new `kitchen-board.test.ts` 8/8), typecheck clean; 15/15 mutants (14 new `kds5-*`, 1 moved; `.validation/kds5-mutants-*.log`); `browser-kitchen.mjs` 85/85 (Edge, 1024x768, 820x1180, 1920x1080; a waiter's till and a kitchen tablet in one run, ten tickets, network cut); `browser-sell` 30/30, `browser-kitchen-counter` 45/45, `browser-tables` 56/56 (run from a copy naming `pos-postgres-1`) unchanged |
 | 6 | **Online orders on the board.** Fired on receipt, countdown, last ready calls the existing status route | HIGH (touches the provider state machine) | integration test; bump drives `ready` and the guard trigger still holds |
 | 7 | **Offline ticket (optional, Q-K3).** Print when sync is down or the kitchen is silent | STANDARD | browser run with the network cut: ticket prints, sale completes, nothing is lost when sync returns |
 | 8 | **Reports.** Prep time per station and item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | report test with known timestamps; `EXPLAIN` not needed at this size |
@@ -225,6 +225,72 @@ What was built, and decisions the next steps must know:
   failed once on a 30.00002-minute timing check and passed alone, pre-existing, see build-notes), DB 51/51, shared 82/82,
   tablet 105/105, typecheck clean; 17/17 mutants caught. No browser check: the only UI change is the picker filter.
   Cross-tenant reads rest on the device credential and RLS, as for every `/sync/*` route; the new test checks cross-outlet.
+
+### Step 4 notes (2026-11-28, part a)
+
+- **Decided 2026-11-28: manual Send only for now.** A cafe's Pay on a draft cart saves a plain `sale.created`, which the
+  server cannot fire (only an order can), and a till stops pulling a visit once it is paid. So "auto-send on pay" and a
+  "Ready for pickup" list of paid orders need a design of their own (4b). The recommendation put to the owner was: under
+  `on_pay`, Pay on a draft saves it as an order on the default table, fires and pays it in one transaction; tills also pull
+  paid visits with unserved fired lines; a `kitchen_send` value `off` as the default. Declined for now. Until then a cafe
+  uses Send (which saves a draft as an order first), then Pay. `outlet.kitchen_send` was **not** added: with one mode
+  there is nothing to choose.
+- **Where Send shows: the outlet has a kitchen tablet.** The pulled outlet row carries `hasKitchen` (a kitchen counter
+  exists, `sync.ts`); creating a kitchen counter restamps the outlet (`admin.ts`), since counters are never deleted and
+  never change kind. Without one, Sell is exactly as before.
+- **Tablet store (`apps/counter/src/order.ts`):** `noteLine`, `sendOrder` (round = 1 + the highest round in the visit's
+  fold; lines with the qty and note shown), `serveOrder` (the ready lines only), `orderReady` (something ready, nothing
+  sent still waiting or cooking), `unsentLines`. Order lines in `LocalSale` now carry `note` and `prep` from the fold.
+  `lineStage` (shared `order.ts`) is the one rule for a line's dot here and on the board (step 5).
+- **Notes are on order lines only, not on a draft cart:** a draft paid directly is a plain sale with no line ids, and
+  the note would be dropped. Tap a line's name to note it. The manager's list is `tenant_setting.line_notes` (0004, up to
+  20, defaults "No onion" ...), edited in Settings → Selling rules; picks toggle on and off as comma-separated parts.
+  `lineNote` (the note rule) moved from `events.ts` to `settings.ts`, so the event and the list share it.
+- **Screen:** Send and Served share one row above Pay (Send is the primary button for a waiter, plain for a cashier);
+  both stay visible and disabled with a reason. Ready badge on the order; a ready order is outlined green on the table
+  strip, map, held chip and held list; a two-note chime when any open order turns ready (not for those already ready when
+  Sell opens). No sound preference yet.
+- **Not done here:** 4b above; the board (step 5); serve-on-pay. Seven older browser scripts hard-code the container
+  `app-postgres-1`, which does not exist on a checkout whose compose project is `pos`. `browser-sell.mjs` and the new
+  script use `docker compose exec -T postgres`; the rest are unchanged, pending the owner's go-ahead.
+
+### Step 5 notes (2026-11-28)
+
+- **The device kind decides the screen, not a route.** `/device/whoami` already said the counter kind; enrolment now stores it
+  (`DeviceInfo.counterKind`) and `App.tsx` opens `KitchenApp` (`Kitchen.tsx`) for a kitchen counter, the till otherwise. No
+  `/kitchen` route: a kitchen tablet can do nothing else, and the server would refuse anything else from it. A tablet enrolled
+  before this build has no kind and is a till (kitchen counters were hidden from the picker until now). The enrolment-code
+  picker now lists K1 as "K1 · Kitchen board", after the tills.
+- **Store: `apps/counter/src/kitchen.ts`** (as `sale.ts` is to `Sell.tsx`). The board is the shared fold of the pulled events
+  (`kitchenVisits`, Dexie v6) plus this tablet's own kept events, as for a till's orders; it writes only
+  `kitchen.line_started|ready|recalled`, through order.ts `write` and `stamp` (now exported). Only the `kitchen` role may.
+- **One shared rule added: `onBoard`** (packages/shared `order.ts`): fired, not ready, not served. Mirror: `ON_BOARD` in sync.ts.
+- **Server change: the kitchen pull sends `voided`** (each line's quantity on the visit's void sales). The fold cannot see a
+  void (`order.voided` is not an order event), so without it a voided order's food looked live on the board. `sinceFired` takes
+  that quantity: all of it voided is CANCELLED, part of it is CHANGED −n.
+- **A ticket is one send** (round, time, sender), not one round number: two tablets sending round 2 offline are two tickets.
+- **Taps.** A line changed since the send (CHANGED ±n, NOTE CHANGED) flashes until tapped; that tap is an acknowledgement kept
+  on this tablet only (`kitchenVisits.seen`, keyed by the change, so a later change flashes again) and writes no event. A
+  CANCELLED line's tap clears it with a ready, which the server records as waste (rules 1 and 2). Otherwise a tap moves the
+  line on: sent → cooking → ready, and a ready line back (recall) within `RECALL_WINDOW_MS`. **Bump** readies every waiting line
+  of the ticket, cancelled ones included: this is also the way to clear a ticket nobody will serve (step 2's open point).
+- **Recall strip:** bumped tickets still within the 2-minute window, latest first, at most 5. A visit the server takes off the
+  board is kept (`offBoard`) while one of its readies can be recalled, then dropped with this tablet's kept events. A cleared
+  cancellation is not offered (taking it back only brings dead food back).
+- **Ages** are from the send's device time against the kitchen's clock, coloured at 5 and 10 minutes (constants in
+  `Kitchen.tsx`; no manager setting until a kitchen asks). The risks table's "server `received_at` when clocks are skewed" is
+  **not done**.
+- **Connection:** the red NOT CONNECTED bar shows when the browser is offline or the change stream is down, with a low two-note
+  sound. A pull every 30 s backs up the stream. A ticket on a table the tablet has not pulled yet makes it sync at once
+  (the stream refreshes orders only), so a new table's code shows within a second, not "?".
+- **Sound:** a three-note chime on a new ticket, on by default, toggled in the header per tablet (`prefs.ts`). The chime moved to
+  `chime.ts` (Sell's Ready chime is the other use); `MoreMenu` moved out of `App.tsx` to its own file for the board's header.
+- **Not done here:** stations (step 3, skipped), the channel badge (all tickets are counter until step 6), a manager's
+  "fix a stuck ticket" route, server-time ages.
+- **Fixed on the way (pre-existing, phase 12): two orders on one table from quick taps.** In map mode the first tap on a free
+  table opens the order asynchronously; a second tap before it was saved and read back opened a second order on the same
+  table, and the waiter carried on with that one, leaving the first (unsent) behind. Found because the board showed the tea
+  sent as 1 after two taps. `Sell.tsx` now keeps the opening order in a ref and adds later taps to it.
 
 Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
 they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real

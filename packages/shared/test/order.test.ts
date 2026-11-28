@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   foldOrder, orderTotals, checkPayment, liveLines, openLines, exclusiveLine, savedDiscount, OutboxEvent, OrderEvent as OrderEventSchema, UNFIRED,
-  ORDER_EVENT_TYPES, inRecallWindow, mergesInto, sinceFired,
+  ORDER_EVENT_TYPES, inRecallWindow, mergesInto, onBoard, sinceFired,
   type OrderEnvelope, type OrderEvent, type OrderFold, type FoldedLine,
 } from '../src/index.ts';
 
@@ -374,6 +374,19 @@ test('kitchen rules 1 and 6: what changed since the fire is a cancel, a quantity
   assert.deepEqual(sinceFired(line(n, 1)!), { cancelled: false, qtyDelta: 0, noteChanged: true });
   assert.deepEqual(sinceFired(line(foldOrder(SALE, base), 1)!), { cancelled: false, qtyDelta: 0, noteChanged: false });
   assert.equal(sinceFired(line(foldOrder(SALE, [env('A', 1, add(1, 3, 0))]), 1)!), null);
+  // Rule 2: what sits on a voided sale is gone too, which the fold alone cannot see (`order.voided` is not folded).
+  const b = foldOrder(SALE, base);
+  assert.deepEqual(sinceFired(line(b, 1)!, 3), { cancelled: true, qtyDelta: -3, noteChanged: false });
+  assert.deepEqual(sinceFired(line(b, 1)!, 1), { cancelled: false, qtyDelta: -1, noteChanged: false }, 'part of it voided');
+});
+
+test('kitchen board: a line is on it from the fire until ready or served, cancelled or not', () => {
+  const fired = { round: 1, at: sec(10), by: uid(90), qty: 1, note: null };
+  assert.equal(onBoard({ fired: null, startedAt: null, readyAt: null, servedAt: null }), false);
+  assert.equal(onBoard({ fired, startedAt: null, readyAt: null, servedAt: null }), true);
+  assert.equal(onBoard({ fired, startedAt: sec(11), readyAt: null, servedAt: null }), true, 'cooking');
+  assert.equal(onBoard({ fired, startedAt: null, readyAt: sec(12), servedAt: null }), false);
+  assert.equal(onBoard({ fired, startedAt: null, readyAt: null, servedAt: sec(12) }), false, 'served before the kitchen bumped');
 });
 
 test('kitchen fold: start and serve are first-wins; ready and recall toggle in time order; a second bump keeps the first', () => {

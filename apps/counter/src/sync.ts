@@ -5,6 +5,7 @@ import { db, getMeta, type DeviceInfo } from './db.ts';
 import { syncLogo } from './logo.ts';
 import { syncItemImages } from './itemImages.ts';
 import { applyVisits, localSettings, type PulledVisit } from './order.ts';
+import { applyKitchenVisits, type PulledKitchenVisit } from './kitchen.ts';
 import { watchStream } from './stream.ts';
 import { markRefused } from './refused.ts';
 import { applyRefund } from './refund.ts';
@@ -92,10 +93,12 @@ async function pullOrdersNow(device: DeviceInfo): Promise<number> {
     });
     checkAuth(r);
     if (!r.ok) throw new Error(`orders pull failed: ${r.status}`);
-    const j = (await r.json()) as { cursor: number; hasMore: boolean; visits: PulledVisit[] };
+    const j = (await r.json()) as { cursor: number; hasMore: boolean; visits: PulledVisit[] | PulledKitchenVisit[] };
     const settings = await localSettings();
-    await db.transaction('rw', [db.visits, db.sales, db.orderEvents, db.entities, db.meta], async () => {
-      await applyVisits(device, j.visits, settings);
+    // A kitchen tablet gets its board's visits, in a shape of their own (kitchen.ts); a till its outlet's open orders.
+    await db.transaction('rw', [db.visits, db.kitchenVisits, db.sales, db.orderEvents, db.entities, db.meta], async () => {
+      if (device.counterKind === 'kitchen') await applyKitchenVisits(device, j.visits as PulledKitchenVisit[]);
+      else await applyVisits(device, j.visits as PulledVisit[], settings);
       await db.meta.put({ key: 'orderCursor', value: j.cursor });
       if (!j.hasMore) await db.meta.put({ key: 'ordersPrimed', value: true });
     });
@@ -160,7 +163,7 @@ export async function enrol(code: string): Promise<DeviceInfo> {
   const who = await fetch('/api/device/whoami', { headers: { authorization: `Device ${credential}` } });
   if (!who.ok) throw new Error('Enrolled, but could not read this counter.');
   const w = await who.json();
-  const device: DeviceInfo = { credential, deviceId, tenantId: credential.split('.')[0]!, outletId: w.outletId, counterId: w.counterId, counterCode: w.counterCode, outletName: w.outletName, timezone: w.timezone };
+  const device: DeviceInfo = { credential, deviceId, tenantId: credential.split('.')[0]!, outletId: w.outletId, counterId: w.counterId, counterCode: w.counterCode, outletName: w.outletName, timezone: w.timezone, counterKind: w.counterKind === 'kitchen' ? 'kitchen' : 'till' };
   await db.meta.put({ key: 'device', value: device });
   return device;
 }

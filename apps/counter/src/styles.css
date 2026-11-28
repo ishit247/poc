@@ -203,3 +203,55 @@ button.primary[data-testid='add-code'] { font-size: 28px; line-height: 1; paddin
 .dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
 .dialog .actions button { white-space: nowrap; }
 .center h1 { margin: 4px 0 0; font-size: 28px; }
+
+/* Kitchen (phase 13 step 4): Send and Served share one row above Pay; an order line's name opens its note; the dot is
+   where the line is in the kitchen; a ready order is outlined green wherever it is listed. */
+.kitchenrow { display: grid; grid-template-columns: 2fr 1fr; gap: 8px; margin-bottom: 8px; }
+.kitchenrow button { min-height: 48px; }
+.cart .note-btn { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 2px 4px; text-align: left; background: none; border: 0; color: inherit; font: inherit; min-width: 0; }
+.cart .note-btn > span { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.line-note { font-weight: 700; color: var(--warnc); font-size: 13px; }
+.add-note { font-size: 12px; opacity: 0.7; }
+.stage { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--muted); box-sizing: border-box; }
+.stage.sent { background: var(--muted); }
+.stage.cooking { background: var(--warnc); border-color: var(--warnc); }
+.stage.ready { background: var(--okc); border-color: var(--okc); }
+.stage.served { background: none; border-color: var(--okc); opacity: 0.6; }
+.badge.ready { background: var(--okc); vertical-align: middle; }
+.tbl.ready, .chipbtn.ready { box-shadow: inset 0 0 0 3px var(--okc); }
+
+/* Kitchen board (phase 13 step 5). Landscape first, large type, no prices. Tickets flow in a grid, oldest first; the
+   Recall strip stays at the bottom. A changed line flashes until tapped; the ticket's edge is its age colour. */
+.kds-down { background: var(--error); color: #fff; font-weight: 700; font-size: 18px; padding: 10px 14px; text-align: center; }
+.kds { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 10px; gap: 10px; }
+.kds-empty { flex: 1; display: flex; align-items: center; justify-content: center; font-size: 20px; }
+.kds-grid { flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; align-content: start; }
+.ticket { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--border); border-top: 8px solid var(--okc); border-radius: 8px; min-width: 0; }
+.ticket.warn { border-top-color: var(--warnc); }
+.ticket.late { border-top-color: var(--error); }
+.ticket > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.ticket .tcode { font-size: 22px; }
+.ticket .tround { font-weight: 700; color: var(--warnc); white-space: nowrap; }
+.ticket .tage { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; }
+.ticket.late .tage { color: var(--error); }
+.ticket ul { list-style: none; margin: 0; padding: 0; flex: 1; }
+.kline { display: flex; gap: 8px; align-items: flex-start; width: 100%; min-height: 52px; padding: 8px 10px; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; color: inherit; font: inherit; font-size: 17px; }
+.kline .kq { font-weight: 700; min-width: 2.2em; }
+.kline .kname { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; gap: 2px; }
+.kline .knote { color: var(--warnc); font-size: 16px; }
+.kline .kchange { color: var(--error); font-size: 14px; letter-spacing: 0.03em; }
+.kline .khint { color: var(--muted); font-size: 12px; }
+.kline.cooking { background: var(--busy); }
+.kline.ready, .kline.served { opacity: 0.55; }
+.kline.ready .kname > span:first-child { text-decoration: line-through; }
+.kline.cancelled .kname > span:first-child, .kline.cancelled .kq { text-decoration: line-through; }
+.kline.flash { animation: kflash 1s steps(2, start) infinite; }
+@keyframes kflash { to { background: var(--banner); box-shadow: inset 4px 0 0 var(--error); } }
+@media (prefers-reduced-motion: reduce) { .kline.flash { animation: none; background: var(--banner); box-shadow: inset 4px 0 0 var(--error); } }
+.ticket .bump { margin: 8px; min-height: 52px; font-size: 18px; width: auto; }
+.kds-recall { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 48px; padding-top: 6px; border-top: 1px solid var(--line); }
+.kds-recall .chipbtn { min-height: 44px; }
+.diet { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid currentColor; border-radius: 2px; vertical-align: baseline; }
+.diet.veg { color: var(--okc); } .diet.egg { color: var(--warnc); } .diet.non_veg { color: var(--error); }
+.diet::after { content: ''; display: block; width: 4px; height: 4px; margin: 1px; border-radius: 50%; background: currentColor; }
+@media (min-width: 1600px) { .kds-grid { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); } .kline { font-size: 20px; } .ticket .tcode { font-size: 28px; } }

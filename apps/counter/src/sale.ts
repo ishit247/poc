@@ -7,7 +7,8 @@ import {
 } from '@pos/shared';
 import { currentShift, db, getMeta, type DeviceInfo, type LocalSale } from './db.ts';
 
-export interface Actor { id: string; name: string; role: 'cashier' | 'waiter' }
+/** Who is signed in on this tablet. A till's staff are cashiers and waiters; a kitchen tablet's are kitchen staff (TABLET_ROLES on the server). */
+export interface Actor { id: string; name: string; role: 'cashier' | 'waiter' | 'kitchen' }
 
 /** The outlet's local calendar date, which is the receipt's business date. */
 export function businessDate(timezone: string, now = new Date()): string {

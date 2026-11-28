@@ -29,7 +29,7 @@ const login = await api('POST', '/login', { email: 'a1@example.test', password: 
 const mgr = login.json.token;
 // Ids are random per seed: read them from the dev database (tenant A).
 const sql = "BEGIN; SELECT set_config('app.tenant_id','00000000-0000-4000-8000-00000000000a',true); SELECT o.id||' '||c.id FROM outlet o JOIN counter c ON c.outlet_id=o.id WHERE o.name='School 1 Canteen' AND c.code='C1'; COMMIT;";
-const ids = execFileSync('docker', ['exec', 'app-postgres-1', 'psql', '-U', 'pos_owner', '-d', 'pos', '-tA', '-c', sql]).toString().split('\n').find((l) => /^[0-9a-f-]{36} [0-9a-f-]{36}$/.test(l)).split(' ');
+const ids = execFileSync('docker', ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'pos_owner', '-d', 'pos', '-tA', '-c', sql]).toString().split('\n').find((l) => /^[0-9a-f-]{36} [0-9a-f-]{36}$/.test(l)).split(' ');
 const outlet = { id: ids[0] }; const counter = { id: ids[1] };
 await api('PUT', `/outlets/${outlet.id}/table-mode`, { mode: 'default' }, mgr);
 const code = (await api('POST', '/enrolment-codes', { outletId: outlet.id, counterId: counter.id }, mgr)).json.code;

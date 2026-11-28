@@ -18,7 +18,11 @@ CREATE TABLE tenant_setting (
   discount_max_bp  int NOT NULL DEFAULT 0 CHECK (discount_max_bp BETWEEN 0 AND 10000),
   discount_reasons text[] NOT NULL DEFAULT ARRAY['Staff meal', 'Regular customer', 'Complaint', 'Late order']
                    CHECK (cardinality(discount_reasons) <= 10),
-  version       bigint NOT NULL DEFAULT 0,
+  -- Kitchen notes a cashier or waiter taps onto an order line (docs/kitchen-display-plan.md rule 6); free text is
+  -- still allowed. Each one is a valid line note (1..80 characters, plain text), checked by the API.
+  line_notes text[] NOT NULL DEFAULT ARRAY['No onion', 'No garlic', 'Less spicy', 'Extra spicy', 'Less oil', 'Parcel']
+             CHECK (cardinality(line_notes) <= 20),
+  version      bigint NOT NULL DEFAULT 0,
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
 SELECT app.make_versioned('tenant_setting');

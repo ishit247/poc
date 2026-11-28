@@ -14,10 +14,11 @@ import { EnrolShell } from './EnrolShell.tsx';
 import { EnrolCodeMaker, InviteScreen, ManagerLogin, ManagerTools } from './manager/index.ts';
 import { RefusedBanner } from './RefusedBanner.tsx';
 import { isRefusedPayment } from './refused.ts';
-import { getFont, getTheme, setFont, setTheme, type FontSize, type Theme } from './prefs.ts';
 import { lastContact, offlineLock, type Lock } from './lock.ts';
 import { localSettings } from './order.ts';
-import { LANGS, setLang, useLang, useT } from './i18n.ts';
+import { useT } from './i18n.ts';
+import { MoreMenu } from './MoreMenu.tsx';
+import { KitchenApp } from './Kitchen.tsx';
 
 function useLive<T>(query: () => Promise<T>, initial: T): T {
   const [v, setV] = useState(initial);
@@ -40,14 +41,14 @@ export function App() {
   // so set-up starts clean, but KEEP the outbox and local sales: nothing the cashier typed is thrown away.
   useEffect(() => onDeviceRejected(() => {
     void (async () => {
-      await db.transaction('rw', [db.meta, db.entities, db.outbox, db.shifts, db.sales, db.orderEvents, db.visits, db.pinState], async () => {
+      await db.transaction('rw', [db.meta, db.entities, db.outbox, db.shifts, db.sales, db.orderEvents, db.visits, db.kitchenVisits, db.pinState], async () => {
         await db.meta.bulkDelete(['device', 'cursor', 'orderCursor', 'ordersPrimed', 'lastPull']);
         await db.entities.clear();
         // Nothing waiting to be sent means every local shift, sale and order was already delivered to a server that no
         // longer knows us. Left behind, an old shift (opened by a user id that no longer exists) would block all payments.
         // With unsent events we keep everything: those sales are the only copy.
         if ((await db.outbox.filter((r) => !r.rejected).count()) === 0) {
-          await Promise.all([db.shifts.clear(), db.sales.clear(), db.orderEvents.clear(), db.visits.clear(), db.pinState.clear()]);
+          await Promise.all([db.shifts.clear(), db.sales.clear(), db.orderEvents.clear(), db.visits.clear(), db.kitchenVisits.clear(), db.pinState.clear()]);
         }
       });
       setNotice(t('This counter is no longer recognised by the server (it was removed, or the server was reset). Please set it up again.'));
@@ -66,7 +67,8 @@ export function App() {
   }
   if (device === undefined) return <main className="center">{t('Loading…')}</main>;
   if (!device) return <EnrolScreen onDone={(d) => { setNotice(''); setDevice(d); }} invitedEmail={invitedEmail} notice={notice} />;
-  return <Counter device={device} />;
+  // A tablet enrolled to a kitchen counter is the kitchen board and nothing else: the server takes kitchen events only from it.
+  return device.counterKind === 'kitchen' ? <KitchenApp device={device} /> : <Counter device={device} />;
 }
 
 function EnrolScreen({ onDone, invitedEmail, notice }: { onDone: (d: DeviceInfo) => void; invitedEmail: string; notice: string }) {
@@ -283,53 +285,5 @@ function OfflineLock({ reason, days, pending, onSync }: { reason: 'never' | 'too
         {pending > 0 ? ' ' + t(pending === 1 ? 'The {n} sale not yet sent is safe on this tablet.' : 'The {n} sales not yet sent are safe on this tablet.', { n: pending }) : ''}</p>
       <button data-testid="lock-sync" className="primary" disabled={busy} onClick={() => { setBusy(true); void onSync().finally(() => setBusy(false)); }}>{busy ? t('Trying…') : t('Try now')}</button>
     </main>
-  );
-}
-
-/** The ⋮ menu: who is signed in (cashier or manager), text size, theme, the drawer (Shift) and, set apart in red, Sign out. Closes on any tap outside it. */
-function MoreMenu({ actor, manager, onShift, onSignOut, onManager }: { actor?: Actor; manager?: { name: string; signedIn: boolean }; onShift?: () => void; onSignOut?: () => void; onManager?: () => void }) {
-  const t = useT();
-  const lang = useLang();
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  const [font, setFontState] = useState<FontSize>(getFont);
-  const [theme, setThemeState] = useState<Theme>(getTheme);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener('pointerdown', away);
-    return () => document.removeEventListener('pointerdown', away);
-  }, [open]);
-  const who = actor ? { name: actor.name, role: actor.role } : manager?.signedIn ? { name: manager.name || t('Manager'), role: 'manager' } : null;
-  return (
-    <div className="more" ref={ref}>
-      <button data-testid="more-menu" className="iconbtn" aria-label={t('More')} aria-expanded={open} onClick={() => setOpen(!open)}>⋮</button>
-      {open && (
-        <div className="popmenu" role="menu">
-          {who && <div className="profile" data-testid="who"><span className="avatar">{who.name.charAt(0).toUpperCase()}</span><span style={{ display: 'flex', flexDirection: 'column' }}><b>{who.name}</b><small>{t(who.role)}</small></span></div>}
-          {who && <hr className="sep" />}
-          <div className="prefrow"><span>{t('Text')}</span>
-            <div className="seg">
-              {(['s', 'm', 'l'] as const).map((f) => <button key={f} data-testid={`font-${f}`} className={font === f ? 'active' : ''} aria-pressed={font === f} onClick={() => { setFont(f); setFontState(f); }}>{f.toUpperCase()}</button>)}
-            </div>
-          </div>
-          <div className="prefrow"><span>{t('Theme')}</span>
-            <div className="seg">
-              {([['dark', 'D'], ['light', 'L']] as const).map(([th, label]) => <button key={th} data-testid={`theme-${th}`} className={theme === th ? 'active' : ''} aria-pressed={theme === th} aria-label={t(`${th} theme`)} onClick={() => { setTheme(th); setThemeState(th); }}>{label}</button>)}
-            </div>
-          </div>
-          <div className="prefrow"><span>{t('Language')}</span>
-            <div className="seg">
-              {LANGS.map((l) => <button key={l.code} data-testid={`lang-${l.code}`} lang={l.code} className={lang === l.code ? 'active' : ''} aria-pressed={lang === l.code} onClick={() => setLang(l.code)}>{l.label}</button>)}
-            </div>
-          </div>
-          {(onShift || onManager) && <hr className="sep" />}
-          {onShift && <button role="menuitem" data-testid="tab-shift" onClick={() => { setOpen(false); onShift(); }}>{t('Shift')}</button>}
-          {onManager && <button role="menuitem" data-testid="mgr-open" onClick={() => { setOpen(false); onManager(); }}>{t('Manager tools')}</button>}
-          {onSignOut && <hr className="sep" />}
-          {onSignOut && <button role="menuitem" className="danger" data-testid={manager ? 'mgr-exit' : 'sign-out'} onClick={() => { setOpen(false); onSignOut(); }}>{t('Sign out')}</button>}
-        </div>
-      )}
-    </div>
   );
 }
