@@ -150,7 +150,7 @@ Order matters: the event schema first, because it is the hardest to change later
 | 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | **Done 2026-11-28** (no station filter: step 3 skipped; notes below). After `up:fresh:test`: API 287/287 (kitchen pull now sends `voided`), shared 83/83, tablet 118/118 (new `kitchen-board.test.ts` 8/8), typecheck clean; 15/15 mutants (14 new `kds5-*`, 1 moved; `.validation/kds5-mutants-*.log`); `browser-kitchen.mjs` 85/85 (Edge, 1024x768, 820x1180, 1920x1080; a waiter's till and a kitchen tablet in one run, ten tickets, network cut); `browser-sell` 30/30, `browser-kitchen-counter` 45/45, `browser-tables` 56/56 (run from a copy naming `pos-postgres-1`) unchanged |
 | 6 | **Online orders on the board.** Fired on accept (decided 2026-11-28, not on receipt), countdown, last ready drives the existing lifecycle | HIGH (touches the provider state machine) | **Done 2026-11-28** (notes below). After `up:fresh:test`: API 289/289 (kitchen.test.ts 17/17, 2 new), DB 51/51, shared 83/83, tablet 120/120 (kitchen-board 10/10, 2 new), typecheck clean; 14/14 new `kds6-*` mutants (`.validation/kds6-mutants.log`); `browser-kitchen-online.mjs` 35/35 (Edge, 1024x768 and 820x1180, a cashier's queue and a kitchen tablet); `browser-kitchen` 85/85 unchanged |
 | 7 | **Offline ticket (optional, Q-K3).** Print when sync is down or the kitchen is silent | STANDARD | browser run with the network cut: ticket prints, sale completes, nothing is lost when sync returns |
-| 8 | **Reports.** Prep time per station and item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | report test with known timestamps; `EXPLAIN` not needed at this size |
+| 8 | **Reports.** Prep time per item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | **Done 2026-11-28** (per item, no station: step 3 skipped; notes below). Report test with known timestamps; `EXPLAIN` not needed at this size |
 | 9 | Customer "now serving" board | STANDARD | optional; only if asked for |
 
 ### Step 1 notes (2026-11-28)
@@ -323,6 +323,24 @@ What was built, and decisions the next steps must know:
 - **Not done:** the board still uses device clocks (the risks table's server-time ages); no seed changes (no schema change, and
   the seeded online orders are handed over or not accepted); no sound or badge on the till when the kitchen readies an
   online order beyond the queue's own status.
+
+### Step 8 notes (2026-11-28)
+
+- **One report, `kitchen`** (Reports screen, manager only, same outlet scope and date range as the others; CSV works).
+  One row per outlet and dish: Sent, Cooked, Average and Slowest minutes, Cooked 10+ min after sending (late), Cancelled
+  after sending (waste). Quantities are portions; the average and slowest are per line. Query is `kitchen()` in
+  `apps/api/src/reports.ts`.
+- **Definitions.** Prep is the line's `ready_at` less its round's `order_fire.fired_at` (the round's own send, so a second
+  round is timed from its own send; an online order's send is its accept). Both clocks are device clocks, so a little skew
+  is possible; a negative result reads as 0. Cancelled is a line removed after the send **or** on a voided sale, whether or
+  not it was cooked (cooked then voided counts in both). Late is `KITCHEN_LATE_MIN` (10, shared `order.ts`), also the board's
+  red; the board now reads the constant, so the rule has one home. A line never sent is not in the report.
+- **Bug the test found:** `GREATEST(0, NULL)` is 0 in Postgres, so an uncooked line was averaged in as a 0-minute prep.
+  Prep is computed only for cooked lines.
+- **Verified.** `zz-reports.test.ts` 5/5 on real Postgres (hand-worked figures on two days, including a 10-minute line, a
+  removed line and a second round), 7/7 `kds8-*` mutants, typecheck clean, tablet 120/120, shared 83/83. **Not
+  browser-checked:** the Reports screen only gained a dropdown entry, but the long "Cooked 10+ min after sending" header has
+  not been looked at at 820 wide. No Reports translations were added.
 
 Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
 they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real

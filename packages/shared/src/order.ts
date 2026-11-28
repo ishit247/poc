@@ -239,6 +239,12 @@ export const inRecallWindow = (readyAt: string, at: string): boolean => Date.par
 export const ONLINE_COOKING: readonly string[] = ['accepted', 'preparing'];
 
 /**
+ * Minutes from the send after which a ticket is late. The board colours it red (apps/counter/src/Kitchen.tsx) and the
+ * kitchen report counts a line cooked this slowly as late (apps/api/src/reports.ts). No manager setting until a kitchen asks.
+ */
+export const KITCHEN_LATE_MIN = 10;
+
+/**
  * The discount saved for the visit's open sale `openSaleId`, or null. One set on an earlier sale of the visit (paid since,
  * so the open sale is a split) does not carry over: what arrives after a payment carries no discount (docs/discounts-plan.md).
  */

@@ -2,14 +2,14 @@
 // columns so the same rows serve the screen and the CSV. Money stays integer paise until the CSV, where it is
 // written as rupees by integer arithmetic (never a float).
 import type pg from 'pg';
-import { csvCell } from '@pos/shared';
+import { csvCell, KITCHEN_LATE_MIN } from '@pos/shared';
 
 export type ColKind = 'text' | 'int' | 'paise';
 export interface Col { key: string; label: string; kind: ColKind; sum?: boolean }
 export type Cell = string | number | null;
 export interface ReportResult { columns: Col[]; rows: Record<string, Cell>[]; totals: Record<string, number> | null }
 
-export const KINDS = ['sales', 'items', 'hourly', 'voids', 'variance', 'unavailable', 'online', 'settlement', 'sync'] as const;
+export const KINDS = ['sales', 'items', 'hourly', 'voids', 'variance', 'unavailable', 'online', 'settlement', 'sync', 'kitchen'] as const;
 export type Kind = (typeof KINDS)[number];
 
 export const SALES_BY = ['day', 'outlet', 'counter', 'cashier', 'channel'] as const;
@@ -171,6 +171,28 @@ async function syncHealth(c: pg.PoolClient, a: Args): Promise<ReportResult> {
     int('pending', 'Waiting to send', false), text('version', 'App version'), int('rejected', 'Events turned away'), int('late', 'Late arrivals')], r.rows);
 }
 
+// The kitchen (phase 13 step 8): per dish, how much was sent, cooked, cooked late and cancelled after the send (waste).
+// Prep is the kitchen's ready less the send, both in whole minutes (a clock a little behind is read as 0). A line is
+// cancelled when it was taken off the order or its sale was voided; cooked food that was then voided counts in both.
+// Lines never sent to the kitchen are not here. An online order's send is its accept.
+async function kitchen(c: pg.PoolClient, a: Args): Promise<ReportResult> {
+  const r = await c.query(
+    `WITH k AS (
+       SELECT o.name AS outlet, l.item_id, l.name_snapshot, l.qty,
+              (l.removed_at IS NOT NULL OR s.status = 'void') AS cancelled,
+              l.ready_at IS NOT NULL AS cooked,
+              CASE WHEN l.ready_at IS NOT NULL THEN GREATEST(0, extract(epoch FROM l.ready_at - f.fired_at) / 60) END AS prep_min
+         FROM sale_line l JOIN sale s ON s.id = l.sale_id JOIN outlet o ON o.id = s.outlet_id
+         JOIN order_fire f ON f.sale_id = COALESCE(s.order_root_id, s.id) AND f.round = l.fired_round
+        WHERE s.outlet_id = ANY($1::uuid[]) AND s.business_date BETWEEN $2::date AND $3::date)
+     SELECT outlet, name_snapshot AS label, sum(qty)::bigint AS sent, (sum(qty) FILTER (WHERE cooked))::bigint AS cooked,
+            round(avg(prep_min))::int AS avg, round(max(prep_min))::int AS slowest,
+            (sum(qty) FILTER (WHERE cooked AND prep_min >= $4))::bigint AS late, (sum(qty) FILTER (WHERE cancelled))::bigint AS cancelled
+       FROM k GROUP BY outlet, item_id, name_snapshot ORDER BY cancelled DESC NULLS LAST, label, outlet`, [a.outletIds, a.from, a.to, KITCHEN_LATE_MIN]);
+  return shape([OUTLET, text('label', 'Item'), int('sent', 'Sent'), int('cooked', 'Cooked'), int('avg', 'Average minutes', false),
+    int('slowest', 'Slowest minutes', false), int('late', `Cooked ${KITCHEN_LATE_MIN}+ min after sending`), int('cancelled', 'Cancelled after sending')], r.rows);
+}
+
 /** bigint columns arrive as strings; amounts stay well inside Number's exact range. */
 function shape(cols: Col[], rows: Record<string, unknown>[]): ReportResult {
   const out = rows.map((r) => Object.fromEntries(cols.map((col): [string, Cell] => {
@@ -184,7 +206,7 @@ function shape(cols: Col[], rows: Record<string, unknown>[]): ReportResult {
 }
 
 const RUN: Record<Kind, (c: pg.PoolClient, a: Args) => Promise<ReportResult>> = {
-  sales, items, hourly, voids, variance, unavailable, online, settlement, sync: syncHealth,
+  sales, items, hourly, voids, variance, unavailable, online, settlement, sync: syncHealth, kitchen,
 };
 
 export const runReport = (c: pg.PoolClient, kind: Kind, a: Args) => RUN[kind](c, a);

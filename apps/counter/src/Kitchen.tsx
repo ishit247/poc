@@ -2,6 +2,7 @@
 // Online only, and it says so loudly when it is not (Q-K3). No prices anywhere. The store is kitchen.ts.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { liveQuery } from 'dexie';
+import { KITCHEN_LATE_MIN } from '@pos/shared';
 import { db, type DeviceInfo } from './db.ts';
 import { loadMenu, type MenuView } from './menu.ts';
 import { pull, pullOrders, push, watchOrders } from './sync.ts';
@@ -16,7 +17,7 @@ import { useT } from './i18n.ts';
 
 /** Ticket age colours, in minutes from the send (plan default 5 and 10; no manager setting until a kitchen asks for one). */
 const WARN_MIN = 5;
-const LATE_MIN = 10;
+const LATE_MIN = KITCHEN_LATE_MIN;
 /** The board's clock: ages and the recall window move on this often. */
 const TICK_MS = 10_000;
 /** A pull now and then even while the stream is up, in case a nudge was lost. */

@@ -15,6 +15,7 @@ const KINDS = [ // names are shown through t()
   { id: 'online', name: 'Online orders', by: [] },
   { id: 'settlement', name: 'Settlement mismatches', by: [] },
   { id: 'sync', name: 'Tablet sync health', by: [] },
+  { id: 'kitchen', name: 'Kitchen', by: [] },
 ] as const;
 
 const shift = (d: string, days: number) => new Date(Date.parse(d) + days * 86_400_000).toISOString().slice(0, 10);

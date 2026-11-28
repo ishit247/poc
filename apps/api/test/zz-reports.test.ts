@@ -12,6 +12,7 @@ import { KINDS, toCsv } from '../src/reports.js';
 const A = '00000000-0000-4000-8000-00000000000a';
 const B = '00000000-0000-4000-8000-00000000000b';
 const D = '2026-03-10';
+const K2 = '2026-03-20'; // kitchen report, second day
 test.after(() => pool.end());
 
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
@@ -44,7 +45,7 @@ async function world() {
       [randomUUID(), A, o, dev, u, `${D}T18:00:00+05:30`]);
 
     let seq = 0;
-    const sale = async (at: string, o2: { channel?: string; status?: string; sub: number; tax: number; reason?: string; flags?: string[]; item: number; name: string; qty: number; pay?: [string, number][]; disc?: number }) => {
+    const sale = async (at: string, o2: { channel?: string; status?: string; sub: number; tax: number; reason?: string; flags?: string[]; item: number; name: string; qty: number; pay?: [string, number][]; disc?: number; date?: string }) => {
       const id = randomUUID();
       const counter = (o2.channel ?? 'counter') === 'counter';
       const paid = (o2.status ?? 'paid') === 'paid';
@@ -53,7 +54,7 @@ async function world() {
         `INSERT INTO sale (id, tenant_id, outlet_id, business_date, shift_id, device_id, created_by, channel, status, receipt_no, receipt_seq, menu_version,
                            subtotal_paise, tax_paise, total_paise, created_at_device, void_reason, flags, discount_paise, discount_reason)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14, $15, $16, $17, $18, $19)`,
-        [id, A, o, D, counter ? sh : null, dev, u, o2.channel ?? 'counter', o2.status ?? 'paid', counter && paid ? `C1-${seq}` : null, counter && paid ? seq : null,
+        [id, A, o, o2.date ?? D, counter ? sh : null, dev, u, o2.channel ?? 'counter', o2.status ?? 'paid', counter && paid ? `C1-${seq}` : null, counter && paid ? seq : null,
           o2.sub, o2.tax, o2.sub - (o2.disc ?? 0) + o2.tax, at, o2.reason ?? null, o2.flags ?? [], o2.disc ?? 0, o2.disc ? 'Staff meal' : null]);
       await c.query(
         `INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise, discount_paise)
@@ -63,13 +64,13 @@ async function world() {
       }
       return id;
     };
-    await sale(`${D}T10:15:00+05:30`, { sub: 10000, tax: 500, item: 0, name: 'Alpha', qty: 2, pay: [['cash', 10500]] });
-    await sale(`${D}T10:40:00+05:30`, { sub: 3000, tax: 0, item: 1, name: 'Beta', qty: 1, pay: [['upi', 3000]], flags: ['late_arrival'] });
-    await sale(`${D}T14:05:00+05:30`, { sub: 5000, tax: 250, item: 0, name: 'Alpha', qty: 1, pay: [['cash', 2000], ['upi', 3250]], flags: ['sold_unavailable'] });
+    const k1 = await sale(`${D}T10:15:00+05:30`, { sub: 10000, tax: 500, item: 0, name: 'Alpha', qty: 2, pay: [['cash', 10500]] });
+    const k2 = await sale(`${D}T10:40:00+05:30`, { sub: 3000, tax: 0, item: 1, name: 'Beta', qty: 1, pay: [['upi', 3000]], flags: ['late_arrival'] });
+    const k3 = await sale(`${D}T14:05:00+05:30`, { sub: 5000, tax: 250, item: 0, name: 'Alpha', qty: 1, pay: [['cash', 2000], ['upi', 3250]], flags: ['sold_unavailable'] });
     // A discounted bill: Beta 20.00 less 2.00 = 18.00 paid in cash. Gross is after the discount; items net is too.
     await sale(`${D}T16:20:00+05:30`, { sub: 2000, tax: 0, item: 1, name: 'Beta', qty: 1, pay: [['cash', 1800]], disc: 200 });
     // A voided discounted bill: its discount is not a discount given, so no total counts it.
-    await sale(`${D}T15:30:00+05:30`, { status: 'void', sub: 1000, tax: 0, item: 1, name: 'Beta', qty: 1, reason: 'wrong bill', disc: 100 });
+    const k4 = await sale(`${D}T15:30:00+05:30`, { status: 'void', sub: 1000, tax: 0, item: 1, name: 'Beta', qty: 1, reason: 'wrong bill', disc: 100 });
     await sale(`${D}T15:00:00+05:30`, { status: 'void', sub: 1000, tax: 0, item: 1, name: 'Beta', qty: 1, reason: '=HYPERLINK("http://x")' });
     const z1 = await sale(`${D}T12:30:00+05:30`, { channel: 'zomato', sub: 4000, tax: 0, item: 1, name: 'Beta', qty: 1, pay: [['aggregator', 4000]] });
     const z2 = await sale(`${D}T13:30:00+05:30`, { channel: 'zomato', status: 'void', sub: 2000, tax: 0, item: 1, name: 'Beta', qty: 1, reason: 'out of stock' });
@@ -88,6 +89,37 @@ async function world() {
     await c.query(
       `INSERT INTO sync_event (tenant_id, id, device_id, seq, type, created_at_device, received_at, outcome, reason, payload)
        VALUES ($1, $2, $3, 1, 'sale.created', $4, $4, 'rejected', 'bad_total', '{}')`, [A, randomUUID(), dev, `${D}T11:00:00+05:30`]);
+    // Kitchen (step 8): each line is sent at the sale's time and cooked `min` minutes later (null: never cooked).
+    // Alpha: 4 and 12 minutes (the 12 is late). Beta: 6, a voided sale's 2 (cooked, then cancelled) and an online
+    // order cancelled before anything was cooked. The discounted Beta sale was never sent.
+    const fire = async (saleId: string, at: string, min: number | null) => {
+      await c.query(`INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id) VALUES ($1, $2, $3, 1, $4, $5, $6)`,
+        [randomUUID(), A, saleId, at, u, dev]);
+      await c.query('UPDATE sale_line SET fired_round = 1, ready_at = $2::timestamptz + $3 * interval \'1 minute\' WHERE sale_id = $1',
+        [saleId, at, min]);
+    };
+    await fire(k1, `${D}T10:15:00+05:30`, 4);
+    await fire(k2, `${D}T10:40:00+05:30`, 6);
+    await fire(k3, `${D}T14:05:00+05:30`, 12);
+    await fire(k4, `${D}T15:30:00+05:30`, 2);
+    await fire(z2, `${D}T13:30:00+05:30`, null);
+    // A second day, so the figures above stay put: one visit sent in two rounds. Alpha cooked in exactly 10 minutes
+    // (late), a second Alpha taken off after the send, and Beta sent 20 minutes later and cooked in 3.
+    const k5 = await sale(`${K2}T12:00:00+05:30`, { sub: 1000, tax: 0, item: 0, name: 'Alpha', qty: 1, date: K2, channel: 'zomato', pay: [['aggregator', 1000]] });
+    const extra = (item: number, name: string, round: number, removed: boolean) => c.query(
+      `INSERT INTO sale_line (tenant_id, sale_id, item_id, name_snapshot, unit_price_paise, gst_rate_bp, qty, line_total_paise, tax_paise, discount_paise,
+                              fired_round, removed_by, removed_at)
+       VALUES ($1, $2, $3, $4, 1000, 0, 1, 1000, 0, 0, $5, $6, $7)`,
+      [A, k5, items[item], name, round, removed ? u : null, removed ? `${K2}T12:05:00+05:30` : null]);
+    await extra(1, 'Beta', 2, false);
+    await extra(0, 'Alpha', 1, true);
+    for (const round of [1, 2]) {
+      await c.query(`INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [randomUUID(), A, k5, round, `${K2}T12:${round === 1 ? '00' : '20'}:00+05:30`, u, dev]);
+    }
+    // The sale's own Alpha line was round 1 and is cooked at 12:10; Beta (round 2) at 12:23; the removed Alpha never.
+    await c.query(`UPDATE sale_line SET fired_round = 1, ready_at = $2::timestamptz WHERE sale_id = $1 AND removed_at IS NULL AND name_snapshot = 'Alpha'`, [k5, `${K2}T12:10:00+05:30`]);
+    await c.query(`UPDATE sale_line SET ready_at = $2::timestamptz WHERE sale_id = $1 AND name_snapshot = 'Beta'`, [k5, `${K2}T12:23:00+05:30`]);
     return { outletId: o, name, cashier: `${name} cashier` };
   });
 }
@@ -157,6 +189,14 @@ test('reports: figures match hand-worked numbers for one outlet and one day', as
 
   const st = await run('settlement');
   assert.deepEqual(st.rows.map((r) => [r.ref, r.result, r.platform, r.ours]), [['Q1', 'amount_mismatch', 4500, 4000], ['Q3', 'unknown_order', 900, null]]);
+
+  const kit = await run('kitchen');
+  assert.deepEqual(kit.rows.map((r) => [r.label, r.sent, r.cooked, r.avg, r.slowest, r.late, r.cancelled]),
+    [['Beta', 3, 2, 4, 6, null, 2], ['Alpha', 3, 3, 8, 12, 1, null]]);
+
+  const kit2 = await run('kitchen', { from: K2, to: K2 });
+  assert.deepEqual(kit2.rows.map((r) => [r.label, r.sent, r.cooked, r.avg, r.slowest, r.late, r.cancelled]),
+    [['Alpha', 2, 1, 10, 10, 1, 1], ['Beta', 1, 1, 3, 3, null, null]], 'ten minutes is late; a removed line is waste; round 2 is timed from its own send');
 
   const sy = await run('sync');
   assert.deepEqual(sy.rows.map((r) => [r.counter, r.device, r.pending, r.version, r.rejected, r.late]), [['C1', 'Till 1', 3, '1.2.3', 1, 1]]);
