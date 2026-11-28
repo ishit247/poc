@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { RECALL_WINDOW_MS } from '@pos/shared';
 import { db, type DeviceInfo } from '../src/db.ts';
 import type { Actor } from '../src/sale.ts';
-import { applyKitchenVisits, board, bumpTicket, recallTicket, tapLine, type PulledKitchenVisit } from '../src/kitchen.ts';
+import { applyKitchenVisits, applyOnlineOrders, board, bumpTicket, recallTicket, tapLine, type PulledKitchenVisit, type PulledOnlineOrder } from '../src/kitchen.ts';
 
 const device: DeviceInfo = { credential: 'x.y.z', deviceId: 'kit-dev', tenantId: 't', outletId: 'o', counterId: 'k', counterCode: 'K1', outletName: 'Test', timezone: 'Asia/Kolkata', counterKind: 'kitchen' };
 const cook: Actor = { id: '33333333-3333-4333-8333-333333333333', name: 'Cook', role: 'kitchen' };
@@ -172,4 +172,61 @@ test('only kitchen staff work the board; a served line is not waiting', async ()
   assert.deepEqual(ticket.lines.map((l) => [l.name, l.waiting]), [['Tea', true], ['Dosa', false]]);
   await assert.rejects(tapLine({ device, actor: { ...cook, role: 'waiter' }, rootId: ROOT, ticket: ticket.key, lineId: TEA }), /Only kitchen staff/);
   await assert.rejects(tapLine({ device, actor: cook, rootId: ROOT, ticket: ticket.key, lineId: DOSA }), /already handed over/);
+});
+
+// --- Step 6: online orders, as the server sends them (apps/api/src/online-kitchen.ts): a base of adds and the accept's fire.
+const ONLINE = uid(2);
+const BASE = '00000000-0000-0000-0000-000000000000';
+const cashier = uid(78);
+function onlineOrder(status = 'accepted', extra: { deviceId: string; seq: number; payload: object }[] = []): PulledOnlineOrder {
+  const add = (seq: number, lineId: string, name: string, qty: number) =>
+    ({ deviceId: BASE, seq, payload: { type: 'order.line_added', schemaVersion: 3, saleId: ONLINE, lineId, itemId: uid(30 + seq), name, unitPaise: 1000, gstRateBp: 500, qty, by: cashier, at: at(0) } });
+  return {
+    rootId: ONLINE,
+    events: [add(1, TEA, 'Tea', 2), add(2, DOSA, 'Dosa', 1),
+      { deviceId: BASE, seq: 3, payload: { type: 'order.fired', schemaVersion: 3, saleId: ONLINE, round: 1, lines: [{ lineId: TEA, qty: 2, note: null }, { lineId: DOSA, qty: 1, note: null }], by: cashier, at: at(10) } },
+      ...extra],
+    voided: [],
+    online: { channel: 'zomato', externalOrderId: 'ZOM-1001', status, readyBy: at(10 + 15 * 60) },
+  };
+}
+const applyOnline = (list: PulledOnlineOrder[]) => db.transaction('rw', [db.kitchenVisits, db.orderEvents, db.meta], () => applyOnlineOrders(list));
+
+test('an online order is a ticket with its platform; its last ready cannot be recalled, and it leaves when the server drops it', async () => {
+  await applyOnline([onlineOrder()]);
+  const ticket = await only();
+  assert.deepEqual([ticket.online?.channel, ticket.online?.externalOrderId, ticket.tableId, ticket.round], ['zomato', 'ZOM-1001', null, 1]);
+  assert.deepEqual(ticket.lines.map((l) => [l.name, l.qty, l.stage]), [['Tea', 2, 'sent'], ['Dosa', 1, 'sent']]);
+
+  // One line ready while the other cooks: a wrong tap can still be taken back.
+  await tapLine({ device, actor: cook, rootId: ONLINE, ticket: ticket.key, lineId: TEA, now: nowAt(20) });
+  await tapLine({ device, actor: cook, rootId: ONLINE, ticket: ticket.key, lineId: TEA, now: nowAt(21) });
+  assert.equal((await line(TEA, 22)).recallable, true);
+  // The last ready moves the order on and tells the platform: nothing of it is offered back, here or in the strip.
+  await bumpTicket({ device, actor: cook, rootId: ONLINE, ticket: ticket.key, now: nowAt(30) });
+  assert.deepEqual(await board(device, nowAt(31)), { tickets: [], recall: [] });
+  await assert.rejects(recallTicket({ device, actor: cook, rootId: ONLINE, ticket: ticket.key, now: nowAt(32) }), /too old/);
+  assert.deepEqual((await payloads()).map((p) => [p.type, p.saleId, p.lineId]),
+    [['kitchen.line_started', ONLINE, TEA], ['kitchen.line_ready', ONLINE, TEA], ['kitchen.line_ready', ONLINE, DOSA]]);
+
+  // The server's list no longer has it: dropped with this tablet's kept events; the outbox still sends them.
+  await applyOnline([]);
+  assert.equal(await db.kitchenVisits.get(ONLINE), undefined);
+  assert.equal(await db.orderEvents.count(), 0);
+  assert.equal(await db.outbox.count(), 3);
+});
+
+test('an online order the counter moved on offers no recall; a cancelled one is CANCELLED; the list leaves table visits alone', async () => {
+  await applyOnline([onlineOrder('ready', [{ deviceId: 'kit-2', seq: 1, payload: { type: 'kitchen.line_ready', schemaVersion: 3, saleId: ONLINE, lineId: TEA, by: cook.id, at: at(20) } }])]);
+  assert.equal((await line(TEA, 21)).recallable, false, 'the counter said ready: the platform was told');
+
+  const cancelled = { ...onlineOrder('cancelled'), voided: [{ lineId: TEA, qty: 2 }, { lineId: DOSA, qty: 1 }] };
+  await applyOnline([cancelled]);
+  assert.deepEqual((await only()).lines.map((l) => [l.cancelled, l.flashing]), [[true, true], [true, true]]);
+
+  // A visit pulled by cursor and an online list side by side: one does not drop the other.
+  await apply(visit(tillEvents()));
+  assert.equal((await board(device, nowAt(20))).tickets.length, 2);
+  await applyOnline([]);
+  assert.deepEqual((await board(device, nowAt(20))).tickets.map((x) => x.rootId), [ROOT]);
 });

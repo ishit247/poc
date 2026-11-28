@@ -418,3 +418,145 @@ test('a visit with a voided split folds and pulls without choking on order.voide
   assert.ok(visit?.open, 'the visit has an open sale again');
   assert.ok(visit.open.events.every((e: { payload: { type: string } }) => e.payload.type !== 'order.voided'));
 });
+
+// --- Step 6: online (Zomato / Swiggy) orders on the board. Accepting fires them; the kitchen's first start and last ready
+// drive the existing lifecycle (routes/online.ts moveOrder), and the guard trigger stays the floor under it.
+
+/** A cashier's session on till `t`, for the online-order routes. */
+async function cashierToken(t: Tab): Promise<string> {
+  const r = await t.app.inject({ method: 'POST', url: '/device/pin-signin', headers: { authorization: `Device ${t.cred}` }, payload: { userId: t.cashierId, pin: '482913' } });
+  assert.equal(r.statusCode, 200, r.body);
+  return r.json().token as string;
+}
+/** A Zomato order of two lines (2 + 1) of the fixture's one Zomato-priced item, keyed at till `t`; its lines in the board's order. */
+async function onlineOrder(t: Tab, token: string) {
+  const item = await withTenant(A, async (c) => (await c.query(
+    `SELECT i.id FROM item i JOIN item_price ip ON ip.item_id = i.id AND ip.channel = 'zomato' AND ip.deleted_at IS NULL
+      WHERE i.deleted_at IS NULL ORDER BY i.name LIMIT 1`)).rows[0].id as string);
+  const r = await t.app.inject({ method: 'POST', url: '/online-orders', headers: bearer(token),
+    payload: { channel: 'zomato', externalOrderId: `K-${crypto.randomUUID().slice(0, 8)}`, lines: [{ itemId: item, qty: 2 }, { itemId: item, qty: 1 }] } });
+  assert.equal(r.statusCode, 201, r.body);
+  const o = r.json();
+  const rows = await withTenant(A, async (c) => (await c.query(
+    'SELECT line_id, qty FROM sale_line WHERE sale_id = $1 ORDER BY name_snapshot, line_id', [o.saleId])).rows as { line_id: string; qty: number }[]);
+  return { id: o.id as string, saleId: o.saleId as string, total: Number(o.totalPaise), lines: rows.map((x) => x.line_id), qtys: rows.map((x) => x.qty) };
+}
+const transition = async (t: Tab, token: string, id: string, body: object) => {
+  const r = await t.app.inject({ method: 'POST', url: `/online-orders/${id}/transition`, headers: bearer(token), payload: body });
+  assert.equal(r.statusCode, 200, r.body);
+};
+/** The order's status, its moves with who made them, and the platform messages queued. */
+async function onlineState(id: string) {
+  return withTenant(A, async (c) => ({
+    status: (await c.query('SELECT status FROM online_order WHERE id = $1', [id])).rows[0].status as string,
+    moves: (await c.query('SELECT to_status, actor_id, device_id FROM online_order_event WHERE online_order_id = $1 ORDER BY at, id', [id])).rows,
+    outbox: (await c.query('SELECT action FROM integration_outbox WHERE online_order_id = $1 ORDER BY created_at, action', [id])).rows.map((r) => r.action as string),
+  }));
+}
+type OnlinePulled = { rootId: string; events: OrderEnvelope[]; voided: { lineId: string; qty: number }[]; online: { channel: string; status: string; readyBy: string | null } };
+async function onlineBoard(k: Tab): Promise<OnlinePulled[]> {
+  const r = await k.app.inject({ method: 'GET', url: '/sync/orders?cursor=0', headers: { authorization: `Device ${k.cred}` } });
+  assert.equal(r.statusCode, 200, r.body);
+  return r.json().online;
+}
+const foldOf = (x: OnlinePulled) => foldOrder(x.rootId, x.events.map((e) => ({ ...e, payload: OrderEvent.parse(e.payload) })));
+
+test('kitchen step 6: an accepted online order is on the board; the first start moves it to preparing, the last ready to ready, and it leaves', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
+  const token = await cashierToken(t);
+  const o = await onlineOrder(t, token);
+  const [a, b] = o.lines;
+  assert.ok(!(await onlineBoard(k)).some((x) => x.rootId === o.saleId), 'not accepted: not on the board');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_started', o.saleId, a!)])), ['rejected:not_fired'], 'and nothing of it can be cooked');
+  const tillPull = await app.inject({ method: 'GET', url: '/sync/orders?cursor=0', headers: { authorization: `Device ${t.cred}` } });
+  assert.ok(!('online' in tillPull.json()), 'a till gets no online list');
+
+  await transition(t, token, o.id, { to: 'accepted', prepMinutes: 15 });
+  const fire = await withTenant(A, async (c) => (await c.query('SELECT round, fired_by, device_id, fired_at FROM order_fire WHERE sale_id = $1', [o.saleId])).rows);
+  assert.deepEqual(fire.map((f) => [f.round, f.fired_by, f.device_id]), [[1, t.cashierId, t.deviceId]], 'the accept is one send, by who accepted, from where');
+  const on = (await onlineBoard(k)).find((x) => x.rootId === o.saleId)!;
+  assert.ok(on, 'accepted: on the board');
+  assert.deepEqual(on.events.map((e) => e.payload.type), ['order.line_added', 'order.line_added', 'order.fired']);
+  assert.deepEqual([on.online.channel, on.online.status], ['zomato', 'accepted']);
+  assert.equal(Date.parse(on.online.readyBy!), fire[0].fired_at.getTime() + 15 * 60_000, 'due 15 minutes after the accept');
+  assert.deepEqual(on.voided, []);
+  assert.deepEqual(foldOf(on).lines.map((l) => [l.lineId, l.qty, l.prep.fired?.round, l.prep.fired?.qty]), [[a, o.qtys[0], 1, o.qtys[0]], [b, o.qtys[1], 1, o.qtys[1]]],
+    'the shared fold sees every line sent, at its quantity, as round 1');
+
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_started', o.saleId, a!)])), ['applied']);
+  let st = await onlineState(o.id);
+  assert.equal(st.status, 'preparing', 'the first start');
+  assert.deepEqual([st.moves.at(-1).actor_id, st.moves.at(-1).device_id], [k.kitchenId, k.deviceId], 'moved by the cook, from the kitchen tablet');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_started', o.saleId, b!)])), ['applied']);
+  assert.equal((await onlineState(o.id)).moves.filter((m) => m.to_status === 'preparing').length, 1, 'a second start moves nothing');
+  // A wrong bump of one line is taken back while the rest is cooking.
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', o.saleId, a!), k.step('kitchen.line_recalled', o.saleId, a!), k.step('kitchen.line_ready', o.saleId, a!)])),
+    ['applied', 'applied', 'applied']);
+  assert.equal((await onlineState(o.id)).status, 'preparing', 'one line ready is not the order ready');
+
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', o.saleId, b!)])), ['applied']);
+  st = await onlineState(o.id);
+  assert.equal(st.status, 'ready', 'the last ready');
+  assert.deepEqual(st.outbox, ['accept', 'ready'], 'the platform is told, once');
+  assert.deepEqual(await withTenant(A, async (c) => (await c.query(
+    'SELECT fired_round, started_at IS NOT NULL AS s, ready_at IS NOT NULL AS r FROM sale_line WHERE sale_id = $1 ORDER BY name_snapshot, line_id', [o.saleId])).rows),
+    [{ fired_round: 1, s: true, r: true }, { fired_round: 1, s: true, r: true }], 'the columns follow the fold');
+  assert.ok(!(await onlineBoard(k)).some((x) => x.rootId === o.saleId), 'ready: off the board');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_recalled', o.saleId, b!)])), ['rejected:online_moved_on'], 'the platform was told: no recall');
+
+  // The guard trigger is still the floor: nothing goes back, whoever writes.
+  await assert.rejects(withTenant(A, (c) => c.query(`UPDATE online_order SET status = 'preparing' WHERE id = $1`, [o.id])), /cannot go from ready to preparing/);
+  await transition(t, token, o.id, { to: 'handed_over' });
+  const m = await money(o.saleId);
+  assert.deepEqual([m.status, m.total], ['paid', o.total], 'prep never moved the money');
+});
+
+test('kitchen step 6: a cancel after the accept stays CANCELLED until cleared; a counter ready takes it off; two kitchens; whose', async () => {
+  const app = buildApp();
+  const t = await Tab.enrol(app);
+  const k = await Tab.kitchen(app);
+  const token = await cashierToken(t);
+
+  // Cancelled while cooking: the food exists, so the board shows it cancelled (rules 1 and 2) and the clearing moves nothing.
+  const c1 = await onlineOrder(t, token);
+  await transition(t, token, c1.id, { to: 'accepted', prepMinutes: 15 });
+  await k.push([k.step('kitchen.line_started', c1.saleId, c1.lines[0]!)]);
+  await transition(t, token, c1.id, { to: 'cancelled', reason: 'customer cancelled' });
+  const shown = (await onlineBoard(k)).find((x) => x.rootId === c1.saleId)!;
+  assert.ok(shown, 'cancelled after the accept: still on the board');
+  assert.deepEqual(shown.voided, [{ lineId: c1.lines[0], qty: c1.qtys[0] }, { lineId: c1.lines[1], qty: c1.qtys[1] }]);
+  assert.ok(foldOf(shown).lines.every((l) => sinceFired(l, shown.voided.find((v) => v.lineId === l.lineId)!.qty)!.cancelled), 'every line shows CANCELLED');
+  assert.deepEqual(statuses(await k.push(c1.lines.map((l) => k.step('kitchen.line_ready', c1.saleId, l)))), ['applied', 'applied'], 'the clearing is recorded (waste)');
+  const s1 = await onlineState(c1.id);
+  assert.equal(s1.status, 'cancelled');
+  assert.ok(!s1.outbox.includes('ready'), 'a cancelled order is never reported ready');
+  assert.ok(!(await onlineBoard(k)).some((x) => x.rootId === c1.saleId), 'cleared: off the board');
+
+  // The counter marks it ready first: off the board, and a late bump is recorded without moving it again.
+  const c2 = await onlineOrder(t, token);
+  await transition(t, token, c2.id, { to: 'accepted', prepMinutes: 15 });
+  await transition(t, token, c2.id, { to: 'ready' });
+  assert.ok(!(await onlineBoard(k)).some((x) => x.rootId === c2.saleId), 'the counter said ready: off the board');
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', c2.saleId, c2.lines[0]!)])), ['applied']);
+  assert.equal((await onlineState(c2.id)).moves.filter((m) => m.to_status === 'ready').length, 1);
+
+  // Two kitchen tablets bump the same lines: the first wins (rule 4), and the order moves once.
+  const c3 = await onlineOrder(t, token);
+  await transition(t, token, c3.id, { to: 'accepted', prepMinutes: 15 });
+  const k2 = await Tab.kitchen(app);
+  assert.deepEqual(statuses(await k.push(c3.lines.map((l) => k.step('kitchen.line_ready', c3.saleId, l)))), ['applied', 'applied']);
+  assert.deepEqual(statuses(await k2.push(c3.lines.map((l) => k2.step('kitchen.line_ready', c3.saleId, l)))), ['duplicate', 'duplicate']);
+  assert.equal((await onlineState(c3.id)).moves.filter((m) => m.to_status === 'ready').length, 1);
+
+  // Whose: another outlet's kitchen neither sees nor bumps it; a till's serve or note on it is not an order event.
+  const c4 = await onlineOrder(t, token);
+  await transition(t, token, c4.id, { to: 'accepted', prepMinutes: 15 });
+  const far = await Tab.enrol(app, 'K1', 'a2@example.test', 'School 2 Canteen');
+  assert.ok(!(await onlineBoard(far)).some((x) => x.rootId === c4.saleId), "not on another outlet's board");
+  assert.deepEqual(statuses(await far.push([far.step('kitchen.line_ready', c4.saleId, c4.lines[0]!)])), ['rejected:wrong_outlet']);
+  assert.deepEqual(statuses(await t.push([t.served(c4.saleId, c4.lines[0]!), t.noted(c4.saleId, c4.lines[0]!, 'x')])), ['rejected:not_an_order', 'rejected:not_an_order']);
+  assert.deepEqual(statuses(await k.push([k.step('kitchen.line_ready', c4.saleId, crypto.randomUUID())])), ['rejected:unknown_line']);
+  assert.equal((await onlineState(c4.id)).status, 'accepted', 'none of that moved it');
+});

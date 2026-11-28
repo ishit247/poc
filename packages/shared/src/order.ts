@@ -216,7 +216,8 @@ export function sinceFired(l: FoldedLine, voidQty = 0): { cancelled: boolean; qt
 
 /**
  * Whether a line is on the kitchen board: fired, and neither ready nor served, whatever became of it since (a cancelled
- * line stays until the kitchen clears it: rules 1 and 2). Mirror: `ON_BOARD` in apps/api/src/routes/sync.ts.
+ * line stays until the kitchen clears it: rules 1 and 2). Mirrors: `ON_BOARD` in apps/api/src/routes/sync.ts, and
+ * `ONLINE_BOARD_SQL` in apps/api/src/online-kitchen.ts for online orders.
  */
 export const onBoard = (p: LinePrep): boolean => p.fired !== null && p.readyAt === null && p.servedAt === null;
 
@@ -229,6 +230,13 @@ export const lineStage = (p: LinePrep): LineStage =>
 export const RECALL_WINDOW_MS = 2 * 60_000;
 /** Whether a recall at `at` is still in time for the ready at `readyAt` (device times). Mirror: ingest `applyLineStep`. */
 export const inRecallWindow = (readyAt: string, at: string): boolean => Date.parse(at) - Date.parse(readyAt) <= RECALL_WINDOW_MS;
+
+/**
+ * An online order's statuses while the kitchen is cooking it (kitchen step 6). Accepting fires it; the kitchen's last ready
+ * moves it on to `ready`, which tells the platform, so from then on nothing of it can be recalled. Mirrors: ingest
+ * `applyLineStep` (refuses the recall), the kitchen pull's ONLINE_BOARD_SQL, and the board (apps/counter/src/kitchen.ts).
+ */
+export const ONLINE_COOKING: readonly string[] = ['accepted', 'preparing'];
 
 /**
  * The discount saved for the visit's open sale `openSaleId`, or null. One set on an earlier sale of the visit (paid since,

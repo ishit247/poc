@@ -105,6 +105,22 @@ export function KitchenApp({ device }: { device: DeviceInfo }) {
 
 const ageMin = (firedAt: string, now: number) => Math.max(0, Math.floor((now - Date.parse(firedAt)) / 60_000));
 
+/**
+ * The ticket's clock: an online order with a promised time counts down to it (late once past, warned in its last
+ * WARN_MIN minutes); any other ticket counts up from the send. One slot, so the header does not change shape.
+ */
+function clockOf(ticket: Ticket, now: number, t: ReturnType<typeof useT>): { level: 'fresh' | 'warn' | 'late'; text: string } {
+  const readyBy = ticket.online?.readyBy;
+  if (readyBy) {
+    const left = Date.parse(readyBy) - now;
+    if (left <= 0) return { level: 'late', text: t('{n} min late', { n: Math.max(1, Math.ceil(-left / 60_000)) }) };
+    // Rounded, not up: a server clock a second ahead of the tablet's must not show 16 for a 15-minute promise.
+    return { level: left <= WARN_MIN * 60_000 ? 'warn' : 'fresh', text: t('Due in {n} min', { n: Math.max(1, Math.round(left / 60_000)) }) };
+  }
+  const age = ageMin(ticket.firedAt, now);
+  return { level: age >= LATE_MIN ? 'late' : age >= WARN_MIN ? 'warn' : 'fresh', text: t('{n} min', { n: age }) };
+}
+
 function Board({ device, actor, menu, sound, onMissing }: { device: DeviceInfo; actor: Actor; menu: MenuView; sound: boolean; onMissing: () => void }) {
   const t = useT();
   const [now, setNow] = useState(Date.now);
@@ -136,7 +152,7 @@ function Board({ device, actor, menu, sound, onMissing }: { device: DeviceInfo; 
     void f().catch((e) => setError(e instanceof Error ? e.message : String(e))).finally(() => { busy.current = false; });
   };
   if (!view) return <main className="center">{t('Loading…')}</main>;
-  const label = (x: Ticket) => (x.tableId && codeOf.get(x.tableId)) || '?';
+  const label = (x: Ticket) => x.online?.externalOrderId ?? ((x.tableId && codeOf.get(x.tableId)) || '?');
   return (
     <main className="kds">
       {error && <div className="banner" role="alert" data-testid="kds-error">{t(error)}</div>}
@@ -165,14 +181,15 @@ function Board({ device, actor, menu, sound, onMissing }: { device: DeviceInfo; 
 
 function TicketCard({ ticket, code, now, menu, onTap, onBump }: { ticket: Ticket; code: string; now: number; menu: MenuView; onTap: (l: BoardLine) => void; onBump: () => void }) {
   const t = useT();
-  const age = ageMin(ticket.firedAt, now);
-  const level = age >= LATE_MIN ? 'late' : age >= WARN_MIN ? 'warn' : 'fresh';
+  const { level, text } = clockOf(ticket, now, t);
+  const channel = ticket.online?.channel;
   return (
     <section className={`ticket ${level}`} data-testid={`ticket-${code}-${ticket.round}`} data-age={level}>
       <header>
+        {channel && <span className={`tchan ${channel}`} data-testid="ticket-channel">{channel === 'zomato' ? 'Zomato' : 'Swiggy'}</span>}
         <b className="tcode">{code}</b>
         {ticket.round > 1 && <span className="tround">{t('Round {n}', { n: ticket.round })}</span>}
-        <span className="tage" data-testid="ticket-age">{t('{n} min', { n: age })}</span>
+        <span className="tage" data-testid="ticket-age">{text}</span>
       </header>
       <ul>
         {ticket.lines.map((l) => <LineRow key={l.lineId} line={l} diet={menu.extras[l.itemId]?.diet ?? null} onTap={() => onTap(l)} />)}

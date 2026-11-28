@@ -5,6 +5,7 @@ import { withTenant } from '../db.js';
 import { ingest } from '../ingest.js';
 import { ordersTopic, publish, subscribe } from '../hub.js';
 import { TABLET_ROLES } from '../scope.js';
+import { KITCHEN_EVENT_TYPES, ONLINE_BOARD_SQL, onlinePulled } from '../online-kitchen.js';
 
 const PAGE = 500;
 const query = z.object({ cursor: z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0) }).strict();
@@ -198,7 +199,11 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
     const results = [];
     for (const e of [...body.data.events].sort((a, b) => a.seq - b.seq)) results.push(await ingest(p, e, settings));
     // After the commits: wake the outlet's other tablets. Over-telling is harmless (a pull with nothing new is cheap).
-    if (results.some((r) => r.status === 'applied')) publish(ordersTopic(p.outletId));
+    if (results.some((r) => r.status === 'applied')) {
+      publish(ordersTopic(p.outletId));
+      // A kitchen's start or last ready may have moved an online order (step 6): wake the counters' online queue too.
+      if (p.counterKind === 'kitchen') publish(p.outletId);
+    }
     return { results };
   });
 
@@ -212,8 +217,11 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
     if (p.kind !== 'device') return reply.code(403).send({ error: 'forbidden' });
 
     const kitchen = p.counterKind === 'kitchen';
-    const rows = await withTenant(p.tenantId, async (c) =>
-      (await c.query(kitchen ? KITCHEN_ORDERS_SQL : ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1', ORDER_EVENT_TYPES])).rows);
+    const { rows, online } = await withTenant(p.tenantId, async (c) => ({
+      rows: (await c.query(kitchen ? KITCHEN_ORDERS_SQL : ORDERS_SQL, [p.outletId, q.data.cursor, q.data.fresh === '1', ORDER_EVENT_TYPES])).rows,
+      // A kitchen tablet also gets the online orders on its board (step 6), the whole list each time, apart from the cursor.
+      online: kitchen ? (await c.query(ONLINE_BOARD_SQL, [p.outletId, KITCHEN_EVENT_TYPES])).rows.map(onlinePulled) : null,
+    }));
     const hasMore = rows.length > ORDER_PAGE;
     const page = hasMore ? rows.slice(0, ORDER_PAGE) : rows;
     const last = page[page.length - 1];
@@ -223,6 +231,7 @@ export const syncRoutes: FastifyPluginAsync = async (app) => {
       visits: page.map((r) => kitchen
         ? { rootId: r.root_id, version: Number(r.version), events: r.events, voided: r.voided }
         : { rootId: r.root_id, version: Number(r.version), sales: r.sales ?? [], open: r.open }),
+      ...(online ? { online } : {}),
     };
   });
 

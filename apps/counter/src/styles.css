@@ -232,6 +232,9 @@ button.primary[data-testid='add-code'] { font-size: 28px; line-height: 1; paddin
 .ticket > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
 .ticket .tcode { font-size: 22px; }
 .ticket .tround { font-weight: 700; color: var(--warnc); white-space: nowrap; }
+.ticket .tchan { align-self: center; padding: 2px 6px; border-radius: 4px; font-size: 13px; font-weight: 700; color: #fff; white-space: nowrap; }
+.ticket .tchan.zomato { background: #c4202f; }
+.ticket .tchan.swiggy { background: #b85400; }
 .ticket .tage { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; }
 .ticket.late .tage { color: var(--error); }
 .ticket ul { list-style: none; margin: 0; padding: 0; flex: 1; }

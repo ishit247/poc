@@ -143,7 +143,11 @@ export interface KitchenVisitRow {
   voided: { lineId: string; qty: number }[];
   offBoard?: boolean;
   seen?: Record<string, string>;
+  /** Set for a Zomato or Swiggy order (kitchen step 6); `rootId` is then its sale. */
+  online?: OnlineTicket;
 }
+/** What the board shows of an online order besides its lines. `readyBy`: the promised time, null when none was given. */
+export interface OnlineTicket { channel: 'zomato' | 'swiggy'; externalOrderId: string; status: string; readyBy: string | null }
 
 /** The tenant's logo, cached so the header and receipt show it with no network. Keyed by content hash. */
 export interface LogoRow { sha: string; type: string; bytes: ArrayBuffer }

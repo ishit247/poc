@@ -922,6 +922,9 @@ export const HI: Record<string, string> = {
   'Nothing on this ticket is waiting.': 'इस टिकट पर कुछ बाकी नहीं है।',
   'That ticket is too old to take back.': 'यह टिकट बहुत पुराना है, वापस नहीं लिया जा सकता।',
   'Kitchen board': 'रसोई बोर्ड',
+  // kitchen board, online orders (phase 13 step 6)
+  'Due in {n} min': '{n} मिनट में देना है',
+  '{n} min late': '{n} मिनट देर',
 };
 
 /** Translate `en` (and fill {vars}). Safe to call outside React; components should use `useT()` so they re-render on a language change. */

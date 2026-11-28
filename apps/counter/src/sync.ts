@@ -5,7 +5,7 @@ import { db, getMeta, type DeviceInfo } from './db.ts';
 import { syncLogo } from './logo.ts';
 import { syncItemImages } from './itemImages.ts';
 import { applyVisits, localSettings, type PulledVisit } from './order.ts';
-import { applyKitchenVisits, type PulledKitchenVisit } from './kitchen.ts';
+import { applyKitchenVisits, applyOnlineOrders, type PulledKitchenVisit, type PulledOnlineOrder } from './kitchen.ts';
 import { watchStream } from './stream.ts';
 import { markRefused } from './refused.ts';
 import { applyRefund } from './refund.ts';
@@ -93,12 +93,15 @@ async function pullOrdersNow(device: DeviceInfo): Promise<number> {
     });
     checkAuth(r);
     if (!r.ok) throw new Error(`orders pull failed: ${r.status}`);
-    const j = (await r.json()) as { cursor: number; hasMore: boolean; visits: PulledVisit[] | PulledKitchenVisit[] };
+    const j = (await r.json()) as { cursor: number; hasMore: boolean; visits: PulledVisit[] | PulledKitchenVisit[]; online?: PulledOnlineOrder[] };
     const settings = await localSettings();
-    // A kitchen tablet gets its board's visits, in a shape of their own (kitchen.ts); a till its outlet's open orders.
+    // A kitchen tablet gets its board's visits, in a shape of their own (kitchen.ts), and the online orders on its board;
+    // a till its outlet's open orders.
     await db.transaction('rw', [db.visits, db.kitchenVisits, db.sales, db.orderEvents, db.entities, db.meta], async () => {
-      if (device.counterKind === 'kitchen') await applyKitchenVisits(device, j.visits as PulledKitchenVisit[]);
-      else await applyVisits(device, j.visits as PulledVisit[], settings);
+      if (device.counterKind === 'kitchen') {
+        await applyKitchenVisits(device, j.visits as PulledKitchenVisit[]);
+        if (j.online) await applyOnlineOrders(j.online);
+      } else await applyVisits(device, j.visits as PulledVisit[], settings);
       await db.meta.put({ key: 'orderCursor', value: j.cursor });
       if (!j.hasMore) await db.meta.put({ key: 'ordersPrimed', value: true });
     });

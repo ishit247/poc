@@ -2,7 +2,7 @@
 
 # Kitchen screen (KDS) — plan
 
-Status: **planned 2026-11-28; steps 1 (events and ingest), 2 (kitchen role, device and pull) and 4a (counter side, manual Send) done the same day; step 3 skipped (Q-K6); decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
+Status: **planned 2026-11-28; steps 1 (events and ingest), 2 (kitchen role, device and pull), 4a (counter side, manual Send), 5 (board) and 6 (online orders) done the same day; step 3 skipped (Q-K6); decisions Q-K1 to Q-K7 taken the same day** (end of this file). Not needed for
 the first pilot; built while waiting for hosting (PLAN.md Q4). Model plan: **HIGH** for the event and ingest steps (sync, schema versions, scope), **STANDARD** for the
 screens. This is the "kitchen tickets" item that PLAN.md section 3 lists as "next after tables, not v1"; it becomes phase 13.
 
@@ -79,8 +79,8 @@ Rules (each becomes a test, as in phase 12):
    unnoted one, or two lines with different notes: they stay separate lines. Notes are not printed on the customer receipt
    by default; they appear on the kitchen board, the counter's order card and the paper ticket.
 
-Online (Zomato/Swiggy) orders enter as already fired, to the station mapped from their items, with the accept-by countdown
-on the ticket. Bumping the last line `ready` calls the existing online status route; no new provider code.
+Online (Zomato/Swiggy) orders enter as fired when the cashier accepts them (step 6 decision), with a countdown to the
+promised time on the ticket. Bumping the last line `ready` moves the order through the existing lifecycle; no new provider code.
 
 ### Data
 
@@ -148,7 +148,7 @@ Order matters: the event schema first, because it is the hardest to change later
 | 3 | **Stations (optional, Q-K6).** `station` table, category and item mapping, Settings → Kitchen. Skip until a customer has more than one cooking place | HIGH (RLS, scope), STANDARD (screen) | RLS test per new table, route-scope test, Settings browser check at 1024 and 820 wide |
 | 4 | **Counter side.** Send, auto-send on pay, line state on the order card, Ready badge and sound, served; **line notes**: a Note button on a cart or order line with the quick-pick list and free text, the manager's list in Settings, notes on the order card | STANDARD | **4a done 2026-11-28** (manual Send only, by decision; notes below). After `up:fresh:test`: API 287/287, tablet 110/110 (new `kitchen.test.ts` 5/5), shared 82/82, typecheck clean; 13/13 mutants (11 new `kds4-*`, 2 moved; `.validation/kds4-mutants.log`); `browser-kitchen-counter.mjs` 45/45 (Edge, 1024x768 and 820x1180, cashier in a cafe and waiter at a table, with a real kitchen device pushing ready); `browser-sell` 30/30 and `browser-settings` 25/25 unchanged. **4b (pay-first sales to the kitchen) not built: deferred** |
 | 5 | **Kitchen board.** The screen, station filter, age colours, bump, recall, change and cancel flashing, connection bar | STANDARD | **Done 2026-11-28** (no station filter: step 3 skipped; notes below). After `up:fresh:test`: API 287/287 (kitchen pull now sends `voided`), shared 83/83, tablet 118/118 (new `kitchen-board.test.ts` 8/8), typecheck clean; 15/15 mutants (14 new `kds5-*`, 1 moved; `.validation/kds5-mutants-*.log`); `browser-kitchen.mjs` 85/85 (Edge, 1024x768, 820x1180, 1920x1080; a waiter's till and a kitchen tablet in one run, ten tickets, network cut); `browser-sell` 30/30, `browser-kitchen-counter` 45/45, `browser-tables` 56/56 (run from a copy naming `pos-postgres-1`) unchanged |
-| 6 | **Online orders on the board.** Fired on receipt, countdown, last ready calls the existing status route | HIGH (touches the provider state machine) | integration test; bump drives `ready` and the guard trigger still holds |
+| 6 | **Online orders on the board.** Fired on accept (decided 2026-11-28, not on receipt), countdown, last ready drives the existing lifecycle | HIGH (touches the provider state machine) | **Done 2026-11-28** (notes below). After `up:fresh:test`: API 289/289 (kitchen.test.ts 17/17, 2 new), DB 51/51, shared 83/83, tablet 120/120 (kitchen-board 10/10, 2 new), typecheck clean; 14/14 new `kds6-*` mutants (`.validation/kds6-mutants.log`); `browser-kitchen-online.mjs` 35/35 (Edge, 1024x768 and 820x1180, a cashier's queue and a kitchen tablet); `browser-kitchen` 85/85 unchanged |
 | 7 | **Offline ticket (optional, Q-K3).** Print when sync is down or the kitchen is silent | STANDARD | browser run with the network cut: ticket prints, sale completes, nothing is lost when sync returns |
 | 8 | **Reports.** Prep time per station and item (fire to ready), late tickets, cancels after fire (waste) | STANDARD | report test with known timestamps; `EXPLAIN` not needed at this size |
 | 9 | Customer "now serving" board | STANDARD | optional; only if asked for |
@@ -291,6 +291,38 @@ What was built, and decisions the next steps must know:
   table opens the order asynchronously; a second tap before it was saved and read back opened a second order on the same
   table, and the waiter carried on with that one, leaving the first (unsent) behind. Found because the board showed the tea
   sent as 1 after two taps. `Sell.tsx` now keeps the opening order in a ref and adds later taps to it.
+
+### Step 6 notes (2026-11-28)
+
+- **Decided 2026-11-28: an online order reaches the board when the cashier accepts it**, not on receipt (the plan's first
+  text). An order that is rejected or expires was never cooked. The ticket counts down to the promised time: the accept
+  plus its prep minutes (the queue's Accept sends 15).
+- **Accept is the send** (`moveOrder` in `routes/online.ts`): every line gets `fired_round = 1` and one `order_fire` row
+  (generated id, server clock, the accepter, their device or else the sale's). Every path to `accepted` goes through it.
+- **One fold for both kinds of order** (`apps/api/src/online-kitchen.ts`). An online sale has no order events and cannot be
+  a visit (`sale` CHECK). The server makes its base from the rows (one `order.line_added` per line, the accept's
+  `order.fired`, device id nil) and adds the kitchen's applied events on that sale. Ingest folds that, and the pull sends it
+  as is, so `foldOrder`, rules 1 to 6 and the board work unchanged. `writeLineState` also matches the sale by its own id.
+- **Ingest** (`applyLineStep`): a kitchen event on an online sale locks the `online_order` row; another outlet's is
+  `wrong_outlet`, an unknown line `unknown_line`, an unaccepted order `not_fired`. Then `moveOnline` runs through
+  `moveOrder` (the guard table, event row, audit, outbox): the first start goes accepted → preparing, and the last ready (nothing
+  of it still `onBoard`) goes on to ready, signed by the cook from the kitchen tablet. A step on an order the counter already
+  moved on, or cancelled, is recorded and moves nothing. A till's fire, serve or note on an online sale stays `not_an_order`.
+- **No recall once the platform was told** (`ONLINE_COOKING` in shared `order.ts`, mirrored on the board): a recall on an
+  order not accepted/preparing is `rejected:online_moved_on`. The board offers none once nothing on the ticket waits.
+  Rare race, accepted: a second kitchen tablet that has not pulled yet may still recall and get the refusal (a parked record).
+- **The kitchen pull** sends `online`, the whole list each time, apart from the cursor (`ONLINE_BOARD_SQL`): accepted or
+  preparing with a line on the board, or cancelled after the accept, with every line `voided`, so the board shows CANCELLED
+  until the kitchen clears it (waste). An order the counter marked ready or handed over is off the board whatever its lines
+  say. The tablet replaces its online rows with the list (`applyOnlineOrders`) and drops the rest with their kept events.
+- **Nudges.** A transition also publishes the orders topic (the board appears, flashes or clears at once); a kitchen push also
+  publishes the outlet topic, so the cashier's online queue shows Preparing and Ready without a tap.
+- **Screen.** The ticket header gets a Zomato or Swiggy badge, the platform's order number instead of a table, and the countdown
+  in the age slot ("Due in 15 min", "3 min late"; warned in the last 5 minutes). Found in the browser run: minutes were rounded
+  up, so a server clock one second ahead showed 16; now rounded.
+- **Not done:** the board still uses device clocks (the risks table's server-time ages); no seed changes (no schema change, and
+  the seeded online orders are handed over or not accepted); no sound or badge on the till when the kitchen readies an
+  online order beyond the queue's own status.
 
 Verification per CLAUDE.md: steps 1 to 3 and 6 are behaviour people depend on (sync, scope, the online state machine), so
 they get real Postgres, mutants for every new guard, and a fresh start from `0001`. Steps 4, 5 and 7 are UI and get a real

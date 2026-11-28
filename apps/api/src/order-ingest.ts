@@ -12,13 +12,15 @@
 // serve and note. It never touches money; the sale_line prep columns are the fold's, written by `writeLineState`.
 import type pg from 'pg';
 import {
-  checkPayment, discountOverCap, exclusiveLine, foldOrder, inRecallWindow, openLines, orderTotals, OrderEvent, ORDER_EVENT_TYPES, paise, UNFIRED,
+  checkPayment, discountOverCap, exclusiveLine, foldOrder, inRecallWindow, onBoard, ONLINE_COOKING, openLines, orderTotals, OrderEvent, ORDER_EVENT_TYPES, paise, UNFIRED,
   type ClosedLine, type FoldedLine, type GstRounding, type OrderEnvelope, type OrderFold, type OrderOpened, type PaymentTaken, type TradingSettings,
 } from '@pos/shared';
 import { audit } from './audit.js';
 import type { DevicePrincipal, Envelope } from './ingest.js';
 import { Defer, Reject } from './sync-outcome.js';
 import { TABLET_ROLES } from './scope.js';
+import { KITCHEN_EVENT_TYPES, ONLINE_ORDER_SQL, onlineEnvelopes, type OnlineRow } from './online-kitchen.js';
+import { moveOrder } from './routes/online.js';
 
 const SKEW_MS = 5 * 60_000;
 const MODES: GstRounding[] = ['half_up', 'up', 'down'];
@@ -217,13 +219,14 @@ export async function applyOrderChange(c: pg.PoolClient, p: DevicePrincipal, e: 
  * Copies each line's note and prep from the fold onto every row of it in the visit (a line may have a row on a paid sale
  * and one for its excess on a split). The fold stays the truth; the columns serve queries and reports. Writes only the
  * rows that differ, and returns how many it wrote. The 0004 line guard lets these columns move on a closed sale's lines.
+ * `rootId` may also be an online sale (step 6), which is its own visit: no sale has it as its root.
  */
 async function writeLineState(c: pg.PoolClient, rootId: string, fold: OrderFold): Promise<number> {
   const ls = fold.lines;
   const r = await c.query(
     `UPDATE sale_line l SET note = x.note, fired_round = x.round, started_at = x.started, ready_at = x.ready, served_at = x.served
        FROM unnest($2::uuid[], $3::text[], $4::int[], $5::timestamptz[], $6::timestamptz[], $7::timestamptz[]) AS x(line_id, note, round, started, ready, served)
-      WHERE l.line_id = x.line_id AND l.sale_id IN (SELECT id FROM sale WHERE order_root_id = $1)
+      WHERE l.line_id = x.line_id AND l.sale_id IN (SELECT id FROM sale WHERE order_root_id = $1 OR id = $1)
         AND (l.note, l.fired_round, l.started_at, l.ready_at, l.served_at) IS DISTINCT FROM (x.note, x.round, x.started, x.ready, x.served)`,
     [rootId, ls.map((l) => l.lineId), ls.map((l) => l.note), ls.map((l) => l.prep.fired?.round ?? null),
      ls.map((l) => l.prep.startedAt), ls.map((l) => l.prep.readyAt), ls.map((l) => l.prep.servedAt)]);
@@ -236,8 +239,11 @@ async function writeLineState(c: pg.PoolClient, rootId: string, fold: OrderFold)
  * line, rule 4; a re-queued copy of a fire): success for its sender, and recorded like any applied event.
  */
 export async function applyLineStep(c: pg.PoolClient, p: DevicePrincipal, e: Envelope, ev: LineStep): Promise<'duplicate' | undefined> {
-  const v = await visitOf(c, p, ev.saleId);
   const kitchen = ev.type.startsWith('kitchen.');
+  // Step 6: an online order has no order events and no visit; the kitchen works it as a visit of its own whose events are
+  // its base plus the kitchen's (online-kitchen.ts). A till's fire, serve or note on it stays `not_an_order`.
+  const online = kitchen ? await onlineOrderOf(c, p, ev.saleId) : null;
+  const v: Visit = online ? { rootId: ev.saleId, rootStatus: online.void ? 'void' : 'open' } : await visitOf(c, p, ev.saleId);
   const ids = ev.type === 'order.fired' ? ev.lines.map((l) => l.lineId) : [ev.lineId];
   if (!kitchen) {
     // Rule 2 is for the kitchen's word on food that exists. Nobody sends, serves or notes a line of a voided sale.
@@ -248,15 +254,18 @@ export async function applyLineStep(c: pg.PoolClient, p: DevicePrincipal, e: Env
   }
   if (!(await worksHere(c, p.outletId, ev.by, kitchen ? KITCHEN : TILL))) throw new Reject(kitchen ? 'not_kitchen' : 'unknown_user');
 
-  const events = await visitEvents(c, v.rootId);
+  const events = online ? onlineEnvelopes(online) : await visitEvents(c, v.rootId);
   const before = foldOrder(v.rootId, events);
   const byId = new Map(before.lines.map((l) => [l.lineId, l]));
   if (ids.some((id) => !byId.has(id))) {
+    if (online) throw new Reject('unknown_line'); // an online order's lines all exist from its creation
     if (await lineRefused(c, v.rootId, ids)) throw new Reject('line_rejected');
     throw new Defer('line_not_yet_received');
   }
   const line = byId.get(ids[0]!)!;
   if (kitchen && !line.prep.fired) throw new Reject('not_fired'); // the kitchen is only ever shown fired lines
+  // The platform has been told the order is ready (or it is closed): the kitchen cannot take a ready back any more.
+  if (online && ev.type === 'kitchen.line_recalled' && !ONLINE_COOKING.includes(online.status)) throw new Reject('online_moved_on');
 
   let duplicate = false;
   switch (ev.type) {
@@ -287,7 +296,31 @@ export async function applyLineStep(c: pg.PoolClient, p: DevicePrincipal, e: Env
   const after = foldOrder(v.rootId, [...events, { deviceId: p.deviceId, seq: e.seq, payload: { ...ev, saleId: v.rootId } }]);
   // A line write comes with a sale write (0004, order_visit): touch the root so other tablets pull the change.
   if (await writeLineState(c, v.rootId, after)) await c.query('UPDATE sale SET flags = flags WHERE id = $1', [v.rootId]);
+  if (online && !duplicate) await moveOnline(c, p, online, ev, after);
   return duplicate ? 'duplicate' : undefined;
+}
+
+/** The online order of sale `saleId`, locked, or null when the sale is not one. Another outlet's is refused. */
+async function onlineOrderOf(c: pg.PoolClient, p: DevicePrincipal, saleId: string): Promise<OnlineRow | null> {
+  const o = (await c.query('SELECT outlet_id FROM online_order WHERE sale_id = $1 FOR UPDATE', [saleId])).rows[0];
+  if (!o) return null;
+  if (o.outlet_id !== p.outletId) throw new Reject('wrong_outlet');
+  return (await c.query(ONLINE_ORDER_SQL, [saleId, KITCHEN_EVENT_TYPES])).rows[0];
+}
+
+/**
+ * What the kitchen's step means for the platform (step 6), through the existing lifecycle (moveOrder: the guard table,
+ * the event row, the audit row, the outbox message). The first start: accepted to preparing. The last ready, when nothing
+ * of the order is waiting any more: on to ready. A step on an order the counter already moved on, or cancelled, moves nothing.
+ */
+async function moveOnline(c: pg.PoolClient, p: DevicePrincipal, o: OnlineRow, ev: LineStep, after: OrderFold): Promise<void> {
+  const to = ev.type === 'kitchen.line_started' && o.status === 'accepted' ? 'preparing'
+    : ev.type === 'kitchen.line_ready' && ONLINE_COOKING.includes(o.status) && !after.lines.some((l) => onBoard(l.prep)) ? 'ready'
+    : null;
+  if (!to) return;
+  const m = await moveOrder(c, { tenantId: p.tenantId, userId: ev.by, deviceId: p.deviceId }, [p.outletId], o.id, to, {});
+  // The status was read under the row lock (onlineOrderOf), so the move cannot be refused here.
+  if (m.kind !== 'ok') throw new Error(`online order ${o.id}: ${to} refused (${m.kind})`);
 }
 
 /** Locks the root of an order sale before the sale itself, so a payment and a line event never wait on each other in turn. */

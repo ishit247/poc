@@ -873,6 +873,25 @@ const MUTANTS = [
   M('kds5-voided-not-sent', 'apps/api/src/routes/sync.ts', "WHERE s.order_root_id = p.root_id AND s.status = 'void' AND l.removed_at IS NULL", "WHERE s.order_root_id = p.root_id AND s.status = 'nothing' AND l.removed_at IS NULL", API_TESTS('kitchen.test.ts')),
   M('kds4-no-kitchen-flag', 'apps/api/src/routes/sync.ts', "'hasKitchen', EXISTS (", "'hasKitchen', false AND EXISTS (", API_TESTS('kitchen.test.ts')),
   M('kds4-kitchen-counter-unannounced', 'apps/api/src/routes/admin.ts', "if (b.data.kind === 'kitchen') await c.query('UPDATE outlet SET table_mode = table_mode", "if (false) await c.query('UPDATE outlet SET table_mode = table_mode", API_TESTS('kitchen.test.ts')),
+  // --- kitchen step 6: online orders on the board (apps/api/test/kitchen.test.ts, apps/counter/test/kitchen-board.test.ts)
+  ...[
+    ['kds6-accept-fires-nothing', 'apps/api/src/routes/online.ts', "} else if (to === 'accepted') {", '} else if (false) {'],
+    ['kds6-accept-no-fire-row', 'apps/api/src/routes/online.ts', '`INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id)\n       SELECT', '`SELECT $1::uuid, $2::uuid, $3::uuid WHERE false AND EXISTS (SELECT'],
+    ['kds6-start-not-preparing', 'apps/api/src/order-ingest.ts', "ev.type === 'kitchen.line_started' && o.status === 'accepted' ? 'preparing'", "false ? 'preparing'"],
+    ['kds6-ready-early', 'apps/api/src/order-ingest.ts', '&& !after.lines.some((l) => onBoard(l.prep)) ?', '?'],
+    ['kds6-ready-when-cancelled', 'apps/api/src/order-ingest.ts', "ev.type === 'kitchen.line_ready' && ONLINE_COOKING.includes(o.status) &&", "ev.type === 'kitchen.line_ready' &&"],
+    ['kds6-recall-after-ready', 'apps/api/src/order-ingest.ts', "if (online && ev.type === 'kitchen.line_recalled' && !ONLINE_COOKING.includes(online.status)) throw new Reject('online_moved_on');", ''],
+    ['kds6-online-any-outlet', 'apps/api/src/order-ingest.ts', "if (o.outlet_id !== p.outletId) throw new Reject('wrong_outlet');", ''],
+    ['kds6-online-columns-unwritten', 'apps/api/src/order-ingest.ts', 'WHERE order_root_id = $1 OR id = $1)', 'WHERE order_root_id = $1)'],
+    ['kds6-board-any-status', 'apps/api/src/online-kitchen.ts', "o.status IN ('accepted', 'preparing', 'cancelled')", 'o.status IS NOT NULL'],
+    ['kds6-board-hides-cancelled', 'apps/api/src/online-kitchen.ts', "o.status IN ('accepted', 'preparing', 'cancelled')", "o.status IN ('accepted', 'preparing')"],
+    ['kds6-online-voided-unsent', 'apps/api/src/online-kitchen.ts', 'voided: r.void ? r.lines.map(', 'voided: false ? r.lines.map('],
+  ].map(([id, file, from, to]) => M(id, file, from, to, API_TESTS('kitchen.test.ts'))),
+  ...[
+    ['kds6-tab-online-recallable', "if (online && !(ONLINE_COOKING.includes(online.status) && lines.some((l) => l.waiting))) lines =", 'if (false) lines ='],
+    ['kds6-tab-online-kept', "filter((r) => !!r.online && !keep.has(r.rootId))", 'filter((r) => !!r.online && false)'],
+    ['kds6-tab-online-drops-visits', "filter((r) => !!r.online && !keep.has(r.rootId))", 'filter((r) => !keep.has(r.rootId))'],
+  ].map(([id, from, to]) => M(id, 'apps/counter/src/kitchen.ts', from, to, { cwd: 'apps/counter', cmd: ['node', '--import', 'tsx', '--test', '--test-concurrency=1', 'test/kitchen-board.test.ts'], noDb: true })),
   M('kds4-line-notes-repeat', 'packages/shared/src/settings.ts', ".refine((xs) => new Set(xs.map((x) => x.toLowerCase())).size === xs.length, 'each note once')", '', API_TESTS('settings.test.ts')),
   // --- discounts step 4: the fold and the server
   M('saved-disc-split-inherits', 'packages/shared/src/order.ts', 'f.discount && f.discount.onSaleId === openSaleId ? f.discount.rule : null', 'f.discount ? f.discount.rule : null', SHARED_ORDER),

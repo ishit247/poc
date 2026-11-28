@@ -251,7 +251,8 @@ CREATE TRIGGER sale_line_guard BEFORE UPDATE OR DELETE ON sale_line FOR EACH ROW
 
 -- One send of a running order to the kitchen (`order.fired`, phase 13): round `round` of the visit whose root is
 -- sale_id, numbered by the sending tablet. The lines it sent carry fired_round. Keyed by the event id, so a report can
--- join the ledger. Append-only: a send happened. REVOKE is what withholds (default privileges grant all four).
+-- join the ledger. An online order's accept is its one send (round 1 of the online sale, server clock, a generated id;
+-- routes/online.ts moveOrder). Append-only: a send happened. REVOKE is what withholds (default privileges grant all four).
 CREATE TABLE order_fire (
   id          uuid PRIMARY KEY,
   tenant_id   uuid NOT NULL REFERENCES tenant(id),

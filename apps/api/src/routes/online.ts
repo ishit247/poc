@@ -4,12 +4,14 @@ import { z } from 'zod';
 import { DEFAULT_SETTINGS, exclusiveLine, paise } from '@pos/shared';
 import { withTenant } from '../db.js';
 import { audit } from '../audit.js';
-import { publish, subscribe } from '../hub.js';
+import { ordersTopic, publish, subscribe } from '../hub.js';
 
 // Online orders (PLAN 11). Online-only calls from a signed-in cashier or manager on an enrolled tablet; they do not
 // go through sync_event. Each order is a `sale` on the platform's channel plus an `online_order` carrying the
 // lifecycle. The sale stays open until handover, then becomes paid with one aggregator payment; a rejected,
 // cancelled or expired order voids it. Online sales belong to no cashier shift (they are not drawer cash).
+// The kitchen's prep on an accepted order does go through sync_event, from the kitchen tablet (online-kitchen.ts); its
+// first start moves the order to `preparing` and its last ready to `ready`, through moveOrder (order-ingest.ts).
 
 const idParams = z.object({ id: z.string().uuid() });
 const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'not found' });
@@ -163,6 +165,14 @@ export async function moveOrder(c: pg.PoolClient, a: { tenantId: string; userId:
     await c.query(`INSERT INTO payment (tenant_id, sale_id, method, amount_paise) VALUES ($1,$2,'aggregator',$3)`, [a.tenantId, o.sale_id, sale.total_paise]);
   } else if (to === 'rejected' || to === 'cancelled' || to === 'expired') {
     await c.query(`UPDATE sale SET status = 'void', void_reason = $2 WHERE id = $1`, [o.sale_id, `online order ${to}: ${extra.reason}`]);
+  } else if (to === 'accepted') {
+    // Accepting is the send to the kitchen (kitchen plan step 6): every line, as round 1, at the server's clock. The board
+    // shows it from here (online-kitchen.ts); an order that is never accepted is never cooked.
+    await c.query('UPDATE sale_line SET fired_round = 1 WHERE sale_id = $1', [o.sale_id]);
+    await c.query(
+      `INSERT INTO order_fire (id, tenant_id, sale_id, round, fired_at, fired_by, device_id)
+       SELECT gen_random_uuid(), tenant_id, id, 1, now(), COALESCE($2, created_by), COALESCE($3, device_id) FROM sale WHERE id = $1`,
+      [o.sale_id, a.userId, a.deviceId]);
   }
   await c.query(
     `UPDATE online_order SET status = $2, status_at = now(), reason = COALESCE($3, reason), prep_minutes = COALESCE($4, prep_minutes) WHERE id = $1`,
@@ -257,7 +267,8 @@ export const onlineRoutes: FastifyPluginAsync = async (app) => {
       return m.kind === 'ok' ? { ...m, order: await fetchOrder(c, p.outletIds, ps.data.id) } : m;
     });
     switch (r.kind) {
-      case 'ok': publish(r.order.outletId); return r.order;
+      // The kitchen board too: an accept puts the order on it, a cancel flashes it, a ready or handover takes it off.
+      case 'ok': publish(r.order.outletId); publish(ordersTopic(r.order.outletId)); return r.order;
       case 'bad_move': return reply.code(409).send({ error: 'bad_move', from: r.from });
       case 'reason_required': return reply.code(422).send({ error: 'reason_required' });
       default: return notFound(reply);
